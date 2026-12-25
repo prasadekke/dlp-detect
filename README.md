@@ -97,7 +97,6 @@ messages. The keys in the AWS documentation (`...EXAMPLE`) are only logged. Limi
 
 - An AWS secret key with no name and no key ID nearby is not reported. It is just 40
   random characters.
-- An AWS secret key without a digit (~0.1%) is not reported.
 - A one- to three-character piece in the middle of a split App token may be taken for
   a reply. It still alerts, but the value named lacks that piece (~0.3% of three-part
   splits).

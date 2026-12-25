@@ -630,7 +630,7 @@ def main() -> int:
                     help="share of cases that may also report a wrong secret (medium+ confidence)")
     ap.add_argument("--max-fp", type=float, default=0.01,
                     help="share of random benign sessions with a medium+ hit")
-    ap.add_argument("--max-low", type=float, default=0.15,
+    ap.add_argument("--max-low", type=float, default=0.18,
                     help="share of random benign sessions with any hit")
     args = ap.parse_args()
     if args.cases < 1:

@@ -576,6 +576,10 @@ fn aws_keys() {
     let docs = format!("AKIAIOSFODNN7EXAMPLE aws_secret_access_key={}{}", "wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
     assert_eq!(scan(&docs).len(), 2);
     assert!(alerts(&scan(&docs)).is_empty());
+    // No digit is needed after the name, but a long identifier is no key.
+    let letters = format!("{}{}", "qKvBnRtWyLpXcZdFgHjM", "aSeUiOoPQwErTzYbVmNk");
+    assert_eq!(alerts(&scan(&format!("aws_secret_access_key={letters}"))).len(), 1);
+    assert!(scan("aws_secret_access_key: ExternalSecretsOperatorClusterStoreNames").is_empty());
     // A commit hash is not a secret key.
     assert!(scan("aws_secret_access_key a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0").is_empty());
 }

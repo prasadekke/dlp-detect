@@ -81,12 +81,16 @@ fn checksum_ok(body: &str) -> bool {
 }
 
 /// Does this look like an AWS secret access key? Hashes in hex and paths do not.
+/// One key in 1,000 has no digit; then at least a quarter must be capitals, unlike
+/// in a long name such as "MyServiceSecretName".
 fn random_secret(s: &str) -> bool {
+    let count = |f: fn(&u8) -> bool| s.bytes().filter(f).count();
+    let capitals = count(u8::is_ascii_uppercase);
     s.len() == AWS_SECRET_LEN
         && s.bytes().all(is_secret_char)
-        && s.bytes().any(|b| b.is_ascii_uppercase())
-        && s.bytes().any(|b| b.is_ascii_lowercase())
-        && s.bytes().any(|b| b.is_ascii_digit())
+        && capitals > 0
+        && count(u8::is_ascii_lowercase) > 0
+        && (count(u8::is_ascii_digit) > 0 || capitals >= AWS_SECRET_LEN / 4)
         && !s.bytes().all(|b| b.is_ascii_hexdigit())
         && distinct(s) >= 16
 }
