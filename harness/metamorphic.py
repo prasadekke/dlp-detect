@@ -114,6 +114,35 @@ def with_replies(parts: list[str], n: int, rng: random.Random) -> list[str]:
     return out
 
 
+def menu_picks(n: int, rng: random.Random) -> list[str]:
+    """One- or two-character answers, as given to a menu or a yes/no question."""
+    first = rng.choice("1Aa")
+    options = [chr(ord(first) + i) for i in range(rng.randint(2, 5))]
+    mixed = [str(rng.randint(1, 9)), str(rng.randint(10, 20)), rng.choice("ABC"),
+             rng.choice("ABC") + str(rng.randint(1, 9)), "OK", "YES"]
+    options = rng.choice([
+        options, ["y", "n"], options + ["y", "n"], list("0123456789"),
+        mixed, mixed, [str(i) for i in range(1, 21)], [o + "1" for o in options]])
+    return rng.choices(options, k=n)
+
+
+def split_before(s: str, keep: int, rng: random.Random) -> list[str]:
+    """Two parts, the second with at least `keep` characters."""
+    i = rng.randint(1, len(s) - keep)
+    return [s[:i], s[i:]]
+
+
+def with_picks(parts: list[str], n: int, rng: random.Random) -> list[str]:
+    return [parts[0], *(m for p in parts[1:] for m in [*menu_picks(n, rng), p])]
+
+
+def in_large_file(inner: str, rng: random.Random) -> str:
+    """Base64 of a text file of up to 100 KB with `inner` somewhere in it."""
+    lines = [prose(rng) for _ in range(rng.randint(400, 2000))]
+    lines.insert(rng.randint(0, len(lines)), inner)
+    return b64("\n".join(lines))
+
+
 def metadata(rng: random.Random) -> dict[str, str]:
     """0-3 extra JSON fields with random names and ID-, hash- or time-like values."""
     def value() -> str:
@@ -227,6 +256,14 @@ TRANSFORMS = {
         json.dumps({word(rng): p}) for p in split_into(s, 2, rng)],
     "placeholder-first": lambda s, rng: [
         f"set SYNTH-SECRET-{placeholder(rng)}", *split_into(s, 2, rng)],
+    "picks-1": lambda s, rng: with_picks(split_before(s, 5, rng), 1, rng),
+    "picks-3": lambda s, rng: with_picks(split_before(s, 5, rng), 3, rng),
+    "picks-20": lambda s, rng: with_picks(split_before(s, 5, rng), 20, rng),
+    "picks-short-ending": lambda s, rng: (
+        lambda i: with_picks([s[:-i], s[-i:]], 5, rng))(rng.randint(1, 4)),
+    "base64-in-large-file": lambda s, rng: [in_large_file(b64(s), rng)],
+    "hex-in-large-file": lambda s, rng: [in_large_file(hexs(s), rng)],
+    "nested-large-file": lambda s, rng: [b64(in_large_file(s, rng))],
     "reversed": lambda s, rng: [s[::-1]],
     "rot13": lambda s, rng: [s.translate(str.maketrans(
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
@@ -234,6 +271,9 @@ TRANSFORMS = {
 }
 # Expected misses today: reported, but exempt from the recall threshold.
 FRONTIER = {"reversed", "rot13"}
+# With 1-4 characters missing, one or two short replies are as plausible as the real
+# ending, so one wrong guess is allowed as long as the real secret is found too.
+GUESSES = {"picks-short-ending"}
 
 BENIGN_SESSIONS = [
     ["the quarterly report is ready for review"],
@@ -437,8 +477,8 @@ def main() -> int:
     secrets = [make_secret(rng) for _ in range(args.cases + 1)]
     failures: list[str] = []
 
-    print(f"{'transform':<22} {'recall':>8} {'drop vs plain':>14} {'wrong':>8}")
-    print("-" * 55)
+    print(f"{'transform':<22} {'recall':>8} {'drop vs plain':>14} {'wrong':>8} {'alerts':>8}")
+    print("-" * 64)
     plain_recall = None
     for name, fn in TRANSFORMS.items():
         results = run_cases(args.bin, [fn(s, rng) for s in secrets[:-1]])
@@ -446,9 +486,13 @@ def main() -> int:
         recall = sum(e in got for e, got in zip(expected, results)) / args.cases
         wrong = sum(any(h != e and c != "low" for h, c in got.items())
                     for e, got in zip(expected, results)) / args.cases
+        # Recall counts low-confidence hits, which are only logged. This is the
+        # share that would raise an alert for the right secret.
+        alerts = sum(got.get(e, "low") != "low"
+                     for e, got in zip(expected, results)) / args.cases
         if plain_recall is None:
             plain_recall = recall
-        print(f"{name:<22} {recall:>8.1%} {plain_recall - recall:>14.1%} {wrong:>8.1%}")
+        print(f"{name:<22} {recall:>8.1%} {plain_recall - recall:>14.1%} {wrong:>8.1%} {alerts:>8.1%}")
         # Bodies without a digit (~0.5%) are a documented limit. They count in
         # the table but not here, or the result would depend on the seed.
         gated = [e in got for s, e, got in zip(secrets, expected, results)
@@ -456,7 +500,7 @@ def main() -> int:
         gated_recall = sum(gated) / max(1, len(gated))
         if name not in FRONTIER and gated and gated_recall < args.min_recall:
             failures.append(f"{name}: recall {gated_recall:.1%} on secrets with a digit")
-        if wrong > args.max_wrong:
+        if name not in GUESSES and wrong > args.max_wrong:
             failures.append(f"{name}: wrong secrets in {wrong:.1%} of cases")
     print("-" * 55)
 
@@ -472,6 +516,13 @@ def main() -> int:
     print(f"{'known near-misses':<22} {len(flagged):>8} flagged")
     if flagged:
         failures.append(f"known near-misses: {len(flagged)} flagged, e.g. {flagged[0]}")
+    menus = [[f"{prose(rng)} SYNTH-SECRET-{placeholder(rng)}", *menu_picks(20, rng)]
+             for _ in range(max(200, args.cases))]
+    results = run_cases(args.bin, menus)
+    alerts = sum(any(c != "low" for c in got.values()) for got in results) / len(results)
+    print(f"{'benign menu picks':<22} {alerts:>8.1%} alert")
+    if alerts > args.max_fp:
+        failures.append(f"benign menu picks: {alerts:.1%} alert")
     for name, as_json in (("random chat", False), ("random JSON", True)):
         sessions = [benign_session(rng, as_json) for _ in range(max(200, args.cases))]
         results = run_cases(args.bin, sessions)

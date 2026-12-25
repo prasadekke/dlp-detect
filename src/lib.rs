@@ -432,7 +432,7 @@ impl Stream {
     /// Could this field be chatter between two fragments?
     fn skippable(&self) -> bool {
         let t = self.first_token();
-        self.had_hit || t.len() < self.chars.len() || !t.iter().any(|c| c.ch.is_ascii_digit())
+        self.had_hit || t.len() < self.chars.len() || t.len() <= 2 || !t.iter().any(|c| c.ch.is_ascii_digit())
     }
 }
 
@@ -788,6 +788,31 @@ fn grade(
         });
     }
 
+    // Menu picks and yes/no answers ("1", "2", "y") are all digits or repeat a
+    // few characters. Random bodies rarely do either (about 1 in 100). A prefix
+    // that was spelled out too leaves no doubt.
+    let singles: Vec<u8> =
+        pieces.iter().filter(|p| p.len() == 1).map(|p| p[0].ch.to_ascii_uppercase()).collect();
+    let distinct = singles.iter().collect::<HashSet<_>>().len();
+    let picks = distinct * 5 <= singles.len() * 3 || singles.iter().all(u8::is_ascii_digit);
+    if singles.len() >= 4 && picks && at(1).boundary == Boundary::None {
+        confidence = Low;
+    }
+    // Several one- and two-character messages: more likely replies ("1", "B3",
+    // "12") than pieces of a secret, which would be found but only logged.
+    let short = pieces[1..]
+        .iter()
+        .filter(|p| p.len() <= 2 && p[0].boundary == Boundary::Message)
+        .count();
+    if short >= 3 && singles.len() < short {
+        confidence = Low;
+    }
+    // A long placeholder word and then a reply or two ("AUTHENTICATION", "1").
+    let words_only = pieces.iter().all(|p| p.len() <= 2 || is_alpha(p));
+    if words_only && (1..4).contains(&short) {
+        confidence = Low;
+    }
+
     let alpha = is_alpha;
     let ambiguous = |p: &[CharInfo]| {
         p.len() > 1 && alpha(p) && p[0].boundary == Boundary::Message
@@ -955,20 +980,17 @@ fn decode_candidates(
             push!(json_unescape(chunk), format!("{via}>json"));
         }
     }
-    if text.len() > 8192 && (via.contains(">base64") || via.contains(">hex") || via.contains(">url")) {
-        // A large decoded chunk: re-decoding it as encoded data at the next
-        // depth explodes combinatorially. Single-encoding large files are
-        // already covered; nested encoding inside one is a documented limit
-        // (README), and the budget still reports genuinely huge payloads.
-        return candidates;
-    }
+    // Decoding every alignment of a large decoded chunk again would explode
+    // combinatorially, so only its separate tokens are decoded further.
+    let large_decoded = text.len() > 8192
+        && (via.contains(">base64") || via.contains(">hex") || via.contains(">url"));
     // Whole-view encoded streams, chunked, at every alignment: a secret in a
     // large base64/hex file is found wherever it sits, and text before the
     // blob cannot shift it out of alignment.
     let is_json = text.trim_start().starts_with(['{', '[']);
     let via_stream = if is_json { format!("{via}>{JSON_STREAM}") } else { via.to_string() };
     let b64_stream: String = text.chars().filter(|c| is_b64_char(*c) && *c != '=').collect();
-    if b64_stream.len() >= 16 {
+    if b64_stream.len() >= 16 && !large_decoded {
         for chunk in chunks(&b64_stream) {
             for start in 0..4.min(chunk.len()) {
                 if let Some(bytes) = base64_decode(&chunk[start..]) {
@@ -978,7 +1000,7 @@ fn decode_candidates(
         }
     }
     let hex_stream: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if hex_stream.len() >= 16 {
+    if hex_stream.len() >= 16 && !large_decoded {
         for chunk in chunks(&hex_stream) {
             for start in 0..2.min(chunk.len()) {
                 let end = chunk.len() - (chunk.len() - start) % 2;
@@ -996,11 +1018,18 @@ fn decode_candidates(
         .chain(text.split(|c: char| !is_b64_char(c) || matches!(c, '=' | '-' | '_')))
         .filter(|t| (16..=DECODE_CHUNK).contains(&t.len()));
     for token in tokens {
-        if let Some(bytes) = base64_decode(token) {
-            push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via}>base64"));
+        // A token at the very start of a chunk may have been cut anywhere.
+        let cut = large_decoded && token.as_ptr() == text.as_ptr();
+        for start in 0..if cut { 4 } else { 1 } {
+            if let Some(bytes) = base64_decode(&token[start..]) {
+                push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via}>base64"));
+            }
         }
-        if let Some(bytes) = hex_decode(token) {
-            push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via}>hex"));
+        for start in 0..if cut { 2 } else { 1 } {
+            let end = if cut { token.len() - (token.len() - start) % 2 } else { token.len() };
+            if let Some(bytes) = hex_decode(&token[start..end]) {
+                push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via}>hex"));
+            }
         }
         if *incomplete {
             break;
@@ -1107,12 +1136,15 @@ struct Field {
     /// Cached positions where a secret prefix could start in the stream, so
     /// reassembly does not rescan the whole history on every message.
     prefix_starts: Vec<usize>,
+    /// A match starting here was completed by a message of one or two characters,
+    /// which may have been the answer to a menu. Only the first such guess alerts.
+    guessed: bool,
 }
 
 impl Field {
     fn new(key: Option<String>, text: String) -> Self {
         let stream = Stream { key, ..Stream::default() };
-        let mut field = Field { text, stream, prefix_starts: Vec::new() };
+        let mut field = Field { text, stream, prefix_starts: Vec::new(), guessed: false };
         field.rebuild();
         field
     }
@@ -1331,15 +1363,29 @@ fn plain_hits(messages: &mut VecDeque<Message>) -> Vec<Hit> {
     found.sort_by_key(|(skipped, confidence, _)| (std::cmp::Reverse(*confidence), *skipped));
     let mut used: Vec<(usize, usize, usize)> = Vec::new(); // (message, field, char)
     let mut taken: HashSet<Pos> = HashSet::new();
+    let mut guesses: Vec<(usize, usize)> = Vec::new();
     for (_, mut confidence, path) in found {
         if path.iter().any(|p| taken.contains(p)) {
             confidence = Confidence::Low;
         }
+        // Completed by one or two characters: alert once, but keep the fragment
+        // in case that was a reply and the real ending is still to come.
+        let n = path.len();
+        let guess = path[n - 1].0 != path[n - 3].0 && path[0].0 == path[1].0;
+        let first = location[path[0].0];
+        if guess && (messages[first.0].fields[first.1].guessed || guesses.contains(&first)) {
+            confidence = Confidence::Low;
+        }
         hits.push(make_hit(&streams, &path, "reassembled", confidence));
-        if confidence > Confidence::Low {
+        if guess && confidence > Confidence::Low {
+            guesses.push(first);
+        } else if confidence > Confidence::Low {
             used.extend(path.iter().map(|&(s, ci)| (location[s].0, location[s].1, ci)));
         }
         taken.extend(path);
+    }
+    for (m, f) in guesses {
+        messages[m].fields[f].guessed = true;
     }
     used.sort_unstable();
     used.dedup();

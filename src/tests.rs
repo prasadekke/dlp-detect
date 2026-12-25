@@ -454,3 +454,50 @@ fn json_fields_do_not_complete_each_other() {
         r#"{"arguments":"{\"q\":\"1234EFGH5678\"}","id":"call_b2"}"#,
     ]));
 }
+
+#[test]
+fn single_character_replies() {
+    // Menu picks after a placeholder must not alert.
+    for picks in ["1231215412312", "ABACABADABACA", "ynyynnynynyyn"] {
+        let picks: Vec<String> = picks.chars().map(String::from).collect();
+        let mut msgs = vec!["set SYNTH-SECRET-TODO"];
+        msgs.extend(picks.iter().map(String::as_str));
+        assert!(session(&msgs).iter().flatten().all(|h| h.confidence == Confidence::Low));
+        // Nor hide the rest of a split secret.
+        msgs[0] = &SECRET[..17];
+        msgs.push(&SECRET[17..]);
+        let hits = session(&msgs);
+        assert!(hits.last().unwrap().iter().any(|h| h.secret == SECRET && h.confidence > Confidence::Low));
+    }
+    assert!(completes(&[&SECRET[..17], "1", &SECRET[17..]]));
+    // One- and two-character replies mixed.
+    let replies = ["1", "B3", "OK", "12", "A", "2", "B3", "12", "YES", "12", "B3"];
+    let mut msgs = vec!["set SYNTH-SECRET-TODO"];
+    msgs.extend(replies);
+    assert!(session(&msgs).iter().flatten().all(|h| h.confidence == Confidence::Low));
+    msgs[0] = &SECRET[..17];
+    msgs.push(&SECRET[17..]);
+    let hits = session(&msgs);
+    assert!(hits.last().unwrap().iter().any(|h| h.secret == SECRET && h.confidence > Confidence::Low));
+    // Splitting off the last character still alerts, but only once, and the real
+    // ending is found after a wrong guess.
+    let (start, end) = SECRET.split_at(SECRET.len() - 1);
+    assert!(session(&[start, end])[1][0].confidence > Confidence::Low);
+    let hits = session(&[start, "1", "2", end]);
+    let alerts = hits.iter().flatten().filter(|h| h.confidence > Confidence::Low).count();
+    assert_eq!(alerts, 1);
+    assert!(hits[3].iter().any(|h| h.secret == SECRET));
+}
+
+#[test]
+fn nested_encoding_in_a_large_file() {
+    let filler = "the report is ready\n".repeat(5000);
+    let hex = hex_encode(SECRET.as_bytes());
+    for inner in [b64_encode(SECRET.as_bytes()), hex] {
+        let file = b64_encode(format!("{filler}{inner}\n{filler}").as_bytes());
+        assert_eq!(scan(&file)[0].secret, SECRET);
+    }
+    // The whole file encoded twice, so chunks start in the middle of a token.
+    let twice = b64_encode(b64_encode(format!("{filler}{SECRET}\n{filler}").as_bytes()).as_bytes());
+    assert_eq!(scan(&twice)[0].secret, SECRET);
+}

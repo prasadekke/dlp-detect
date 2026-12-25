@@ -201,8 +201,13 @@ flowchart LR
 
 Current numbers: about 99% recall or better on every transform (the misses are
 mostly bodies with no digits, a structural trade-off) except the
-reversed/rot13 frontier (0%, by design — see limits). 0% wrong secrets,
-0% alerts on benign sessions; 3–13% of them log a `low` hit. About 0.15 ms per
+reversed/rot13 frontier (0%, by design — see limits). Recall counts `low` hits,
+which are only logged. The harness's `alerts` column shows the share that would
+alert: about 94% for a two-part split, 84% for three parts and about 30% for nine, as
+short pieces look like ordinary words. Wrong secrets stay within 1%, except when
+short replies stand in for a 1-4 character ending. There are
+0% alerts on random benign chat and JSON; 2–13% of those sessions log a `low`
+hit. Menu answers after a placeholder alert in at most 0.4% of sessions. About 0.15 ms per
 message on ordinary traffic and 1.1 ms on fuzz input.
 
 ## What it does not do
@@ -210,9 +215,9 @@ message on ordinary traffic and 1.1 ms on fuzz input.
 - **Paraphrase / summary / translation** of sensitive content — no semantics.
 - **Reversed or rot13** secrets — the stated frontier; each new transform
   family is a deliberate addition, not a free consequence.
-- **Nested encoding inside a large decoded chunk** (hex inside a 320 KB
-  base64 file) — documented limit; the budget reports genuinely huge
-  payloads as `incomplete` rather than skipping silently.
+- **Nested encoding wrapped over several lines inside a large decoded file** —
+  unbroken tokens are decoded again, wrapped ones are not. The budget reports
+  genuinely huge payloads as `incomplete` rather than skipping silently.
 - **Real secret formats yet** — the synthetic keyword is a stand-in.
   Swapping in AWS/GitHub/JWT formats, entropy checks, or exact-data
   fingerprint matching is the next layer, and it plugs into the same

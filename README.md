@@ -111,7 +111,8 @@ that, hold messages until the conversation has been checked.
 transformed) plus fixed and randomised benign sessions. Replies, placeholder
 words, JSON keys and IDs are made up at random, so the detector cannot be tuned to
 a fixed list. A case counts only if the
-exact secret's hash is reported; other hits of medium or higher confidence count
+exact secret's hash is reported, at any confidence (the `alerts` column shows how
+often it would alert); other hits of medium or higher confidence count
 as wrong. It also checks invalid UTF-8, re-alerting and decoys.
 
 It exits 1 if a threshold is missed (`--min-recall`, `--max-wrong`, `--max-fp`,
@@ -128,9 +129,15 @@ engine, agent/MCP hooks. Known limits:
   indistinguishable from grouped prose words and is missed (~0.5% of bodies).
 - Large encoded payloads are decoded in overlapping chunks at every
   alignment, under a total decode budget; if the budget runs out the scan is
-  reported `incomplete` rather than passing silently. Nested encoding inside
-  a large decoded chunk (e.g. hex inside a 320 KB base64 file) is not
-  re-decoded.
+  reported `incomplete` rather than passing silently. Inside a large
+  decoded chunk, only unbroken tokens are decoded again, so a nested secret that
+  is wrapped over several lines there is missed.
+- Replies that are just a code or number of three or more characters ("A12",
+  "1001") look like pieces of a secret. After a placeholder they can alert, and
+  between two real pieces they can hide the secret.
+- When 1-4 characters are missing, one or two short replies ("1", "B3") complete the
+  secret as plausibly as the real ending. The first such guess alerts, possibly
+  naming the wrong secret. The fragment is kept, so the real ending is still found.
 - A fragment is only continued at the start of a later message (or JSON value)
   or by its last word, so fragments buried mid-sentence are missed. A last word
   counts only when the secret is in two parts, and is often `low`.
