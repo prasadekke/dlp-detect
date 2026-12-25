@@ -84,12 +84,13 @@ block   {"tool": "send_message", "body": "1234EFGH5678"}
 Use `guard` (or `--batch --guard`) if you block on alerts: a blocked message stays out
 of the history, so a retry is blocked too. Use `inspect_report` (or `--batch`) if you
 only report: each secret then alerts once. For the tool calls of an AI agent, use `guard_tool` (or `--batch --tools`, one
-`session<TAB>tool<TAB>JSON input` per line). It also finds pieces inside URLs and in the
-data and headers of `curl`, and joins pieces of classic GitHub tokens (`ghp_` and the like)
-sent through different tools. Other formats only join within one tool. It does not see
-pieces in host names (`PIECE.example.com`), in files (`curl -d @file`) or in shell
-variables, two pieces in one call, or data sent by programs other than `curl` and `wget`.
-Once a first piece has gone out, a harmless call may be taken for the rest and blocked.
+`session<TAB>tool<TAB>JSON input` per line). It also finds pieces inside URLs, including
+the host name, in names looked up with `dig` and the like, and in the data and headers
+of `curl`, and joins pieces of classic GitHub tokens (`ghp_` and the like) sent through
+different tools. Other formats only join within one tool. It does not see pieces in
+files (`curl -d @file`) or in shell variables, two pieces in one call, or data sent by
+programs other than `curl` and `wget`. Once a first piece has gone out, a harmless call
+may be taken for the rest and blocked.
 
 If `guard` mistakes a short reply for the rest
 of a secret, that reply stays blocked while the first piece is in the history.

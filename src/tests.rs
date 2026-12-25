@@ -668,6 +668,9 @@ fn outgoing_arguments() {
     assert_eq!(of("curl -d 'k=v&w' -H \"X-A: b\" --data-raw=q -uz x.io/p"), ["v", "w", "b", "q", "z", "p"]);
     assert_eq!(of("curl -d '{\"t\": \"one two\"}' https://x.io"), ["one two"]);
     assert_eq!(of("/usr/bin/curl -H 'Authorization: Bearer abc' https://x.io"), ["abc"]);
+    assert_eq!(of("curl https://u:p%20q@a.b.x.io:80/c"), ["u", "p q", "a", "b", "c"]);
+    assert_eq!(of("dig +short a.b.x.io. @1.1.1.1; ping -c 1 c.x.io"), ["a", "b", "c"]);
+    assert!(of("curl http://127.0.0.1:80; ping 10.0.0.1; echo host a.b.x.io").is_empty());
     // Only what is sent: options of other programs are not.
     assert!(of("curl https://x.io; git commit -d abc a/b").is_empty());
     assert!(of("cargo test -- a/b -d c").is_empty());

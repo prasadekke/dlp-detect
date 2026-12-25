@@ -13,6 +13,9 @@ const DATA: &[&str] = &[
     "-A", "--user-agent", "-e", "--referer", "--post-data", "--body-data",
 ];
 
+/// Programs that send the host name they are given to a name server.
+const LOOKUP: &[&str] = &["dig", "nslookup", "host", "ping"];
+
 /// The outgoing parts of a text. Only a shell command has `curl` options.
 pub(crate) fn outgoing(text: &str, command: bool) -> Vec<String> {
     let mut out = Vec::new();
@@ -23,15 +26,19 @@ pub(crate) fn outgoing(text: &str, command: bool) -> Vec<String> {
         return finish(out);
     }
     let mut sender = false; // inside a curl or wget command
+    let mut lookup = false; // inside a command that looks up a name
+    let mut first = true; // the next word is the name of a program
     let mut data = false; // the next word is the value of a DATA option
     for word in shell_words(text) {
         if out.len() >= MAX_ARGS {
             break;
         }
         let Some(word) = word else {
-            (sender, data) = (false, false);
+            (sender, lookup, data) = (false, false, false);
+            first = true;
             continue;
         };
+        let program = std::mem::replace(&mut first, false);
         if data {
             data = false;
             values(&word, &mut out);
@@ -39,6 +46,10 @@ pub(crate) fn outgoing(text: &str, command: bool) -> Vec<String> {
             url(&word, &mut out);
         } else if matches!(word.rsplit('/').next(), Some("curl" | "wget")) {
             sender = true;
+        } else if program && word.rsplit('/').next().is_some_and(|w| LOOKUP.contains(&w)) {
+            lookup = true;
+        } else if lookup && !word.starts_with(['-', '+']) {
+            host(&word, &mut out);
         } else if sender && DATA.contains(&word.as_str()) {
             data = true;
         } else if sender && word.starts_with("--") {
@@ -54,7 +65,7 @@ pub(crate) fn outgoing(text: &str, command: bool) -> Vec<String> {
             if word.is_char_boundary(2) && DATA.contains(&&word[..2]) {
                 values(&word[2..], &mut out);
             }
-        } else if sender && word.contains(['/', '?']) {
+        } else if sender && word.contains(['/', '?', '.']) {
             url(&word, &mut out); // a URL without a scheme
         }
     }
@@ -69,12 +80,29 @@ fn finish(mut parts: Vec<String>) -> Vec<String> {
     parts
 }
 
-/// Path segments and query values of a URL, without the host.
+/// The parts of a host name before the domain ("a" and "b" in "a.b.example.com"),
+/// and a user name or password in front of it. An IP address has no such parts.
+fn host(text: &str, out: &mut Vec<String>) {
+    let name = text.rsplit_once('@').map_or(text, |(user, name)| {
+        out.extend(user.split(':').map(crate::url_decode));
+        name
+    });
+    let name = name.split(':').next().unwrap_or("").trim_end_matches('.');
+    let labels: Vec<&str> = name.split('.').take(MAX_ARGS).collect();
+    if labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+        return;
+    }
+    let before_domain = labels.len().saturating_sub(2);
+    out.extend(labels[..before_domain].iter().map(|l| l.to_string()));
+}
+
+/// Host name, path segments and query values of a URL.
 fn url(word: &str, out: &mut Vec<String>) {
     let rest = word.split_once("://").map_or(word, |(_, rest)| rest);
     let rest = rest.trim_end_matches([')', ']', '>', '"', '\'', '.', ',', ';']);
-    let Some(host) = rest.find(['/', '?', '#']) else { return };
-    for part in rest[host..].split(['/', '?', '&', '#']).take(MAX_ARGS) {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    host(&rest[..end], out);
+    for part in rest[end..].split(['/', '?', '&', '#']).take(MAX_ARGS) {
         out.push(crate::url_decode(part.split_once('=').map_or(part, |(_, value)| value)));
     }
 }
