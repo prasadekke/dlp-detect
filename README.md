@@ -97,6 +97,10 @@ messages. The keys in the AWS documentation (`...EXAMPLE`) are only logged. Limi
 
 - An AWS secret key with no name and no key ID nearby is not reported. It is just 40
   random characters.
+- An AWS secret key without a digit (~0.1%) is not reported.
+- A one- to three-character piece in the middle of a split App token may be taken for
+  a reply. It still alerts, but the value named lacks that piece (~0.3% of three-part
+  splits).
 - These formats are matched exactly. Changed case, or spaces or dashes between the
   characters, defeats the match.
 - Short replies between the pieces of a key can complete it wrongly. That alert
@@ -166,6 +170,8 @@ engine, agent/MCP hooks. Known limits:
 - A fragment is only continued at the start of a later message (or JSON value)
   or by its last word, so fragments buried mid-sentence are missed. A last word
   counts only when the secret is in two parts, and is often `low`.
+- With other messages in between, a secret in three or more pieces can be missed if two
+  or more pieces are only letters, as they look like words (~2% of three-part splits).
 - With other messages in between, split secrets are missed if the body has no
   digits (~0.5%) or the pieces mix upper and lower case.
 - A JSON value of exactly the missing length, such as an ID after a placeholder,
