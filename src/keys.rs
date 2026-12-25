@@ -86,7 +86,7 @@ fn checksum_ok(body: &str) -> bool {
 fn random_secret(s: &str) -> bool {
     let count = |f: fn(&u8) -> bool| s.bytes().filter(f).count();
     let capitals = count(u8::is_ascii_uppercase);
-    s.len() == AWS_SECRET_LEN
+    s.len() == AWS_SECRET_LEN + 1
         && s.bytes().all(is_secret_char)
         && capitals > 0
         && count(u8::is_ascii_lowercase) > 0
