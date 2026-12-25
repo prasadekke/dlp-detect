@@ -5,18 +5,20 @@
 //!   dlp-detect --batch    read `destination<TAB>payload` lines on stdin
 //!                         (bytes; invalid UTF-8 is decoded lossily, never
 //!                         silently skipped). For each input line, print one
-//!                         `DETECTED <masked> hash=<fnv1a> via=<view>
+//!                         `DETECTED <masked> hash=<hmac> via=<view>
 //!                         confidence=<tier>` line per hit, then `done`.
 //!                         A line `---` resets the session and prints
 //!                         `reset` then `done`. Session state persists
-//!                         across lines (fragment reassembly) and is
-//!                         consumed on a hit.
+//!                         across lines (fragment reassembly); a
+//!                         line alerts only if it contains or completes a
+//!                         secret.
 //!
-//! Full secrets are never printed; the hash lets a harness verify the exact
-//! secret was found.
+//! Full secrets are never printed. `hash` is a truncated HMAC-SHA-256 keyed by
+//! the DLP_DETECT_HMAC_KEY environment variable, so a key holder can verify the
+//! exact secret was found. Without that variable a random per-process key is used.
 
 use dlp_detect::Session;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -27,7 +29,28 @@ fn main() {
     }
 }
 
+/// Key for output fingerprints. Never falls back to a guessable key.
+fn hmac_key() -> Vec<u8> {
+    const MIN_KEY_LEN: usize = 16;
+    if let Some(key) = std::env::var_os("DLP_DETECT_HMAC_KEY") {
+        let key = key.into_encoded_bytes();
+        if key.len() < MIN_KEY_LEN {
+            eprintln!("DLP_DETECT_HMAC_KEY must be at least {MIN_KEY_LEN} bytes");
+            std::process::exit(2);
+        }
+        return key;
+    }
+    let mut key = vec![0u8; 32];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut key));
+    if let Err(e) = read {
+        eprintln!("no random key available ({e}); set DLP_DETECT_HMAC_KEY");
+        std::process::exit(2);
+    }
+    key
+}
+
 fn batch() {
+    let key = hmac_key();
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut out = std::io::stdout().lock();
@@ -56,7 +79,7 @@ fn batch() {
                     out,
                     "DETECTED {} hash={} via={} confidence={}",
                     hit.masked(),
-                    hit.hash(),
+                    hit.fingerprint(&key),
                     hit.via,
                     hit.confidence.as_str()
                 );
