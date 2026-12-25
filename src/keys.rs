@@ -467,6 +467,12 @@ pub(crate) fn completed(entries: &[Entry]) -> Vec<(usize, Hit, bool)> {
     for (e, entry) in entries.iter().enumerate().take_while(|(_, e)| e.message < newest) {
         for &(start, named) in &entry.pieces.starts {
             let begin = &entry.pieces.text[start..];
+            // Two pieces with a valid checksum need no search. In a long session it
+            // could run out of steps before it gets to a short last piece.
+            if let Some(token) = direct(&entries[e], begin, entries, newest) {
+                hits.push((e, hit(&token, GITHUB, "reassembled", Confidence::High), false));
+                continue;
+            }
             // First without anything that looks like a reply, then with it.
             for replies in [false, true] {
                 let allowed = steps.min(MAX_STEPS / 4);
@@ -504,6 +510,25 @@ pub(crate) fn completed(entries: &[Entry]) -> Vec<(usize, Hit, bool)> {
         }
     }
     hits
+}
+
+/// Is this a GitHub token whose checksum proves that its pieces belong together?
+fn has_checksum(token: &str, kind: &str, confidence: Confidence) -> bool {
+    kind == GITHUB
+        && confidence == Confidence::High
+        && !token.starts_with("github_pat_")
+        && !token[4..].contains('_')
+}
+
+/// In tool calls: a token made of `begin` and one word of the newest message.
+fn direct(first: &Entry, begin: &str, entries: &[Entry], newest: usize) -> Option<String> {
+    if !first.tool || !begin.starts_with('g') || newest > first.message + MAX_CHATTER + 1 {
+        return None;
+    }
+    let last = entries.iter().rev().take_while(|e| e.message == newest && e.tool);
+    last.flat_map(|e| &e.pieces.words).map(|word| format!("{begin}{word}")).find(|token| {
+        matches!(check(token, false), Status::Full(kind, c) if has_checksum(token, kind, c))
+    })
 }
 
 struct Search<'a> {
@@ -577,10 +602,7 @@ impl Search<'_> {
                             continue; // wrong checksum, so a wrong combination
                         }
                         // Only the checksum proves that the pieces belong together.
-                        let checked = github
-                            && !joined.starts_with("github_pat_")
-                            && !joined[4..].contains('_')
-                            && confidence == Confidence::High;
+                        let checked = has_checksum(&joined, kind, confidence);
                         if crossed && !checked {
                             continue;
                         }

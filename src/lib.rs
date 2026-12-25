@@ -1315,6 +1315,12 @@ impl Session {
         Self::default()
     }
 
+    /// For `guard_tool`. Tool calls are larger than chat messages, so a short history
+    /// would forget a first piece after a few of them.
+    pub fn for_tools() -> Self {
+        Session { max_buffer: 64 * 1024, ..Self::default() }
+    }
+
     /// Inspect one outbound message. Returns the secrets this message contains
     /// or completes (possibly none).
     pub fn inspect(&mut self, destination: &str, payload: &str) -> Vec<Hit> {

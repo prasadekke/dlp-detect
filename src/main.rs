@@ -91,7 +91,8 @@ fn batch(guard: bool, tools: bool) {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut out = std::io::stdout().lock();
-    let mut session = Session::new();
+    let new = if tools { Session::for_tools } else { Session::new };
+    let mut session = new();
     let mut raw: Vec<u8> = Vec::new();
     loop {
         raw.clear();
@@ -107,7 +108,7 @@ fn batch(guard: bool, tools: bool) {
         let line = String::from_utf8_lossy(&raw);
         let line = line.trim_end_matches(['\n', '\r']);
         if line == "---" {
-            session = Session::new();
+            session = new();
             let _ = writeln!(out, "reset");
         } else {
             let (dest, payload) = line.split_once('\t').unwrap_or(("default", line));

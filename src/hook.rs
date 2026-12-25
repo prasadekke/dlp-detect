@@ -286,7 +286,7 @@ impl Sessions {
             let oldest = self.known.iter().min_by_key(|(_, s)| s.1).map(|(id, _)| id.clone());
             oldest.and_then(|id| self.known.remove(&id));
         }
-        let new = || (Session::new(), Instant::now());
+        let new = || (Session::for_tools(), Instant::now());
         let (session, used) = self.known.entry(id.to_string()).or_insert_with(new);
         *used = Instant::now();
         session.guard_tool(id, tool, input)
