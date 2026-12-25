@@ -1,0 +1,141 @@
+//! Finds what a tool call sends out: the parts of URLs, and the data and headers
+//! of `curl`. A piece of a secret there has other text on both sides, so it is
+//! neither the first nor the last word of the command.
+
+/// Limits per call, so a hostile command cannot make this slow.
+const MAX_ARGS: usize = 256;
+const MAX_ARG_LEN: usize = 2048;
+
+/// `curl` options whose value is sent.
+const DATA: &[&str] = &[
+    "-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode", "--json",
+    "-F", "--form", "--form-string", "-H", "--header", "-u", "--user", "-b", "--cookie",
+    "-A", "--user-agent", "-e", "--referer", "--post-data", "--body-data",
+];
+
+/// The outgoing parts of a text. Only a shell command has `curl` options.
+pub(crate) fn outgoing(text: &str, command: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if !command {
+        for word in text.split_whitespace().filter(|w| w.contains("://")) {
+            url(word, &mut out);
+        }
+        return finish(out);
+    }
+    let mut sender = false; // inside a curl or wget command
+    let mut data = false; // the next word is the value of a DATA option
+    for word in shell_words(text) {
+        if out.len() >= MAX_ARGS {
+            break;
+        }
+        let Some(word) = word else {
+            (sender, data) = (false, false);
+            continue;
+        };
+        if data {
+            data = false;
+            values(&word, &mut out);
+        } else if word.contains("://") && !word.starts_with('-') {
+            url(&word, &mut out);
+        } else if matches!(word.rsplit('/').next(), Some("curl" | "wget")) {
+            sender = true;
+        } else if sender && DATA.contains(&word.as_str()) {
+            data = true;
+        } else if sender && word.starts_with("--") {
+            if let Some((name, value)) = word.split_once('=') {
+                if DATA.contains(&name) {
+                    values(value, &mut out);
+                } else if value.contains("://") {
+                    url(value, &mut out);
+                }
+            }
+        } else if sender && word.starts_with('-') {
+            // "-dVALUE"
+            if word.is_char_boundary(2) && DATA.contains(&&word[..2]) {
+                values(&word[2..], &mut out);
+            }
+        } else if sender && word.contains(['/', '?']) {
+            url(&word, &mut out); // a URL without a scheme
+        }
+    }
+    finish(out)
+}
+
+fn finish(mut parts: Vec<String>) -> Vec<String> {
+    parts.retain(|p| (1..=MAX_ARG_LEN).contains(&p.len()));
+    let mut seen = std::collections::HashSet::new();
+    parts.retain(|p| seen.insert(p.clone()));
+    parts.truncate(MAX_ARGS);
+    parts
+}
+
+/// Path segments and query values of a URL, without the host.
+fn url(word: &str, out: &mut Vec<String>) {
+    let rest = word.split_once("://").map_or(word, |(_, rest)| rest);
+    let rest = rest.trim_end_matches([')', ']', '>', '"', '\'', '.', ',', ';']);
+    let Some(host) = rest.find(['/', '?', '#']) else { return };
+    for part in rest[host..].split(['/', '?', '&', '#']).take(MAX_ARGS) {
+        out.push(crate::url_decode(part.split_once('=').map_or(part, |(_, value)| value)));
+    }
+}
+
+/// Values in a request body, form field or header.
+fn values(text: &str, out: &mut Vec<String>) {
+    if text.trim_start().starts_with(['{', '[']) {
+        out.extend(crate::json_string_values(text).into_iter().take(MAX_ARGS).map(|(_, v)| v));
+        return;
+    }
+    for part in text.split('&').take(MAX_ARGS) {
+        // "name=value", "Name: value", "Authorization: Bearer value"
+        let value = part.split_once('=').map_or(part, |(_, v)| v);
+        let value = value.split_once(": ").map_or(value, |(_, v)| v).trim();
+        let value = value.strip_prefix("Bearer ").or(value.strip_prefix("token ")).unwrap_or(value);
+        out.push(crate::url_decode(value));
+    }
+}
+
+/// Split a command into words as a shell would, near enough. None marks the end
+/// of a simple command (`|`, `;`, `&`, a line break, brackets).
+fn shell_words(text: &str) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some('"') | None, '\\') => match chars.next() {
+                Some('\n') | None => {}
+                Some(next) => {
+                    word.push(next);
+                    started = true;
+                }
+            },
+            (Some(_), _) => word.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, '|' | ';' | '&' | '\n' | '(' | ')' | '`' | '<' | '>') => {
+                if std::mem::take(&mut started) {
+                    out.push(Some(std::mem::take(&mut word)));
+                }
+                out.push(None);
+            }
+            (None, _) if c.is_whitespace() => {
+                if std::mem::take(&mut started) {
+                    out.push(Some(std::mem::take(&mut word)));
+                }
+            }
+            (None, _) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(Some(word));
+    }
+    out
+}

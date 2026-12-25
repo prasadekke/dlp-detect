@@ -16,6 +16,9 @@
 //!                         the same, for callers that block on high and medium:
 //!                         a line that alerts is not added to the history, so
 //!                         sending it again alerts again.
+//!   fragment-dlp --batch --tools
+//!                         the same as --guard, for tool calls. A line is
+//!                         `session<TAB>tool<TAB>JSON input`.
 //!
 //! Full secrets are never printed. `hash` is a truncated HMAC-SHA-256 keyed by
 //! the FRAGMENT_DLP_HMAC_KEY environment variable, so a key holder can verify the
@@ -27,7 +30,8 @@ use std::io::{BufRead, Read, Write};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--batch") {
-        batch(args.iter().any(|a| a == "--guard"));
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        batch(has("--guard"), has("--tools"));
     } else {
         demo();
     }
@@ -53,7 +57,7 @@ fn hmac_key() -> Vec<u8> {
     key
 }
 
-fn batch(guard: bool) {
+fn batch(guard: bool, tools: bool) {
     let key = hmac_key();
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -78,7 +82,10 @@ fn batch(guard: bool) {
             let _ = writeln!(out, "reset");
         } else {
             let (dest, payload) = line.split_once('\t').unwrap_or(("default", line));
-            let report = if guard {
+            let report = if tools {
+                let (tool, input) = payload.split_once('\t').unwrap_or(("", payload));
+                session.guard_tool(dest, tool, input)
+            } else if guard {
                 session.guard(dest, payload)
             } else {
                 session.inspect_report(dest, payload)

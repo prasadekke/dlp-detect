@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
+mod args;
 mod hmac;
 mod keys;
 pub use hmac::hmac_sha256;
@@ -331,6 +332,12 @@ fn json_string_values(text: &str) -> Vec<(String, String)> {
 /// that is itself a string (tool-call `arguments`). A plain message is one
 /// field without a key.
 fn canonical_fields(payload: &str) -> Vec<(Option<String>, String)> {
+    let label_free = |(key, text): (_, String)| (key, strip_label(&text).to_string());
+    raw_fields(payload).into_iter().map(label_free).collect()
+}
+
+/// The same, with labels such as "part 2:" still in place.
+fn raw_fields(payload: &str) -> Vec<(Option<String>, String)> {
     fn unwrap(text: &str, depth: usize, out: &mut Vec<(Option<String>, String)>) -> bool {
         if depth == 0 || !text.starts_with(['{', '[']) {
             return false;
@@ -338,7 +345,7 @@ fn canonical_fields(payload: &str) -> Vec<(Option<String>, String)> {
         let values = json_string_values(text);
         for (key, value) in &values {
             if !unwrap(value.trim(), depth - 1, out) {
-                out.push((Some(key.to_ascii_lowercase()), strip_label(value).to_string()));
+                out.push((Some(key.to_ascii_lowercase()), value.clone()));
             }
         }
         !values.is_empty()
@@ -346,7 +353,7 @@ fn canonical_fields(payload: &str) -> Vec<(Option<String>, String)> {
     let raw = strip_invisible(payload);
     let mut fields = Vec::new();
     if !unwrap(raw.trim(), 3, &mut fields) {
-        fields.push((None, strip_label(&raw).to_string()));
+        fields.push((None, raw));
     }
     fields
 }
@@ -1117,6 +1124,13 @@ pub struct ScanReport {
     pub incomplete: bool,
 }
 
+impl ScanReport {
+    /// Nothing that should be blocked: no hits, or only low ones.
+    fn is_quiet(&self) -> bool {
+        self.hits.iter().all(|h| h.confidence == Confidence::Low)
+    }
+}
+
 /// Scan one payload (all canonical/decoded views).
 pub fn scan_report(payload: &str) -> ScanReport {
     let (views, incomplete) = decoded_views(payload.trim());
@@ -1152,6 +1166,9 @@ struct Field {
     guessed: bool,
     /// For AWS and GitHub credentials sent in pieces.
     pieces: keys::Pieces,
+    /// Taken out of another field of the same message, so it does not count
+    /// towards the size of the history.
+    extracted: bool,
 }
 
 impl Field {
@@ -1163,6 +1180,7 @@ impl Field {
             prefix_starts: Vec::new(),
             guessed: false,
             pieces: keys::Pieces::default(),
+            extracted: false,
         };
         field.rebuild();
         field
@@ -1217,6 +1235,9 @@ impl Field {
 #[derive(Debug, Clone)]
 struct Message {
     fields: Vec<Field>,
+    /// A tool call. One agent makes them all, so pieces of a credential with a
+    /// checksum join across tools and fields.
+    tool: bool,
 }
 
 fn prefix_starts(chars: &[CharInfo]) -> Vec<usize> {
@@ -1237,11 +1258,27 @@ impl Message {
                 .into_iter()
                 .map(|(key, text)| Field::new(key, text))
                 .collect(),
+            tool: false,
         }
     }
 
+    /// A tool call: its fields, and the parts of URLs and commands that are sent.
+    fn tool_call(tool: &str, input: &str) -> Self {
+        let mut message = Message { tool: true, ..Message::new(input) };
+        let key = format!("{tool} argument");
+        for (name, text) in raw_fields(input) {
+            let command = name.as_deref() == Some("command");
+            for part in args::outgoing(&text, command) {
+                let mut field = Field::new(Some(key.clone()), strip_label(&part).to_string());
+                field.extracted = true;
+                message.fields.push(field);
+            }
+        }
+        message
+    }
+
     fn size(&self) -> usize {
-        self.fields.iter().map(|f| f.text.len()).sum::<usize>() + 1
+        self.fields.iter().filter(|f| !f.extracted).map(|f| f.text.len()).sum::<usize>() + 1
     }
 }
 
@@ -1287,15 +1324,20 @@ impl Session {
     /// Like `inspect`, but reports whether the payload scan was incomplete
     /// (decode budget exhausted), so it never passes silently.
     pub fn inspect_report(&mut self, destination: &str, payload: &str) -> ScanReport {
-        self.record(destination, payload, |_| true)
+        self.record(destination, payload, Message::new(payload), |_| true)
     }
 
     /// For callers that block on an alert (high or medium). A blocked message was
     /// not sent, so it leaves no trace in the history: sent again, it is blocked again.
     pub fn guard(&mut self, destination: &str, payload: &str) -> ScanReport {
-        self.record(destination, payload, |r| {
-            r.hits.iter().all(|h| h.confidence == Confidence::Low)
-        })
+        self.record(destination, payload, Message::new(payload), ScanReport::is_quiet)
+    }
+
+    /// Like `guard`, for the tool calls of an agent. `input` is the JSON input of the
+    /// tool. Also finds pieces in the middle of URLs and `curl` commands, and joins
+    /// pieces of classic GitHub tokens sent through different tools.
+    pub fn guard_tool(&mut self, session: &str, tool: &str, input: &str) -> ScanReport {
+        self.record(session, input, Message::tool_call(tool, input), ScanReport::is_quiet)
     }
 
     /// Inspect a message, and keep it in the history if `sent` says so.
@@ -1303,6 +1345,7 @@ impl Session {
         &mut self,
         destination: &str,
         payload: &str,
+        mut message: Message,
         sent: fn(&ScanReport) -> bool,
     ) -> ScanReport {
         // Degenerate limits would silently disable reassembly; clamp them.
@@ -1310,7 +1353,6 @@ impl Session {
         self.max_destinations = self.max_destinations.max(1);
         let report = scan_report(payload);
         let own = report.hits;
-        let mut message = Message::new(payload);
         for field in &mut message.fields {
             field.stream.had_hit = !own.is_empty();
             // Cut complete secrets out, so what remains can still be a fragment.
@@ -1376,7 +1418,7 @@ fn key_hits(messages: &mut VecDeque<Message>) -> Vec<Hit> {
         for (f, field) in message.fields.iter().enumerate() {
             location.push((m, f));
             let key = field.stream.key.as_deref();
-            entries.push(keys::Entry { message: m, key, pieces: &field.pieces });
+            entries.push(keys::Entry { message: m, key, tool: message.tool, pieces: &field.pieces });
         }
     }
     let found = keys::completed(&entries);

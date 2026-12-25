@@ -453,6 +453,8 @@ fn is_reply(word: &str) -> bool {
 pub(crate) struct Entry<'a> {
     pub message: usize,
     pub key: Option<&'a str>,
+    /// Part of a tool call.
+    pub tool: bool,
     pub pieces: &'a Pieces,
 }
 
@@ -470,7 +472,7 @@ pub(crate) fn completed(entries: &[Entry]) -> Vec<(usize, Hit, bool)> {
                 let allowed = steps.min(MAX_STEPS / 4);
                 let found = Vec::new();
                 let mut search = Search { entries, newest, named, replies, steps: allowed, found };
-                search.extend(e, begin, 1, false);
+                search.extend(e, begin, 1, false, false);
                 steps -= allowed - search.steps;
                 let ambiguous = search.found.len() > 1;
                 if let Some(mut f) = search.found.into_iter().next() {
@@ -538,8 +540,8 @@ impl Search<'_> {
 
     /// Continue `so_far`, which ends in entry `from`, up to the newest message.
     /// Nearer messages are tried first.
-    fn extend(&mut self, from: usize, so_far: &str, pieces: usize, loose: bool) {
-        let Entry { message, key, .. } = self.entries[from];
+    fn extend(&mut self, from: usize, so_far: &str, pieces: usize, loose: bool, crossed: bool) {
+        let Entry { message, key, tool, .. } = self.entries[from];
         for e in from + 1..self.entries.len() {
             let entry = &self.entries[e];
             // A bare name ("aws_secret_access_key:") only concerns the next message.
@@ -547,7 +549,11 @@ impl Search<'_> {
             if entry.message > message + gap + 1 {
                 break;
             }
-            if entry.message == message || entry.key != key {
+            // Pieces under different names join only between tool calls, and only
+            // if a checksum then proves that they belong together.
+            let crossed = crossed || entry.key != key;
+            let may_cross = tool && entry.tool && !so_far.is_empty() && !self.named;
+            if entry.message == message || (crossed && !may_cross) {
                 continue;
             }
             for word in &entry.pieces.words {
@@ -564,7 +570,7 @@ impl Search<'_> {
                     || entry.message > message + 1
                     || (!newest && *word != entry.pieces.text);
                 match check(&joined, self.named) {
-                    Status::Partial if entry.message < self.newest => self.extend(e, &joined, pieces + 1, loose),
+                    Status::Partial if entry.message < self.newest => self.extend(e, &joined, pieces + 1, loose, crossed),
                     Status::Full(kind, confidence) if entry.message == self.newest => {
                         let github = kind == GITHUB;
                         if github && confidence == Confidence::Low {
@@ -575,6 +581,9 @@ impl Search<'_> {
                             && !joined.starts_with("github_pat_")
                             && !joined[4..].contains('_')
                             && confidence == Confidence::High;
+                        if crossed && !checked {
+                            continue;
+                        }
                         let limit = if checked { Confidence::High } else { Confidence::Medium };
                         self.found.push(Completed {
                             secret: joined,
