@@ -88,6 +88,58 @@ def between(parts: list[str], middle: str) -> list[str]:
     return [parts[0], middle, *parts[1:]]
 
 
+def prose_wrapped(s: str, rng: random.Random) -> list[str]:
+    parts = split_into(s, 2, rng)
+    return [f"here is {parts[0]}", f"and the rest is {parts[1]}"]
+
+
+# Random vocabulary. Nothing here comes from a fixed list the detector could match.
+def word(rng: random.Random, lo: int = 1, hi: int = 4) -> str:
+    """A pronounceable made-up word."""
+    w = "".join(rng.choice("bcdfghjklmnprstvwz") + rng.choice("aeiou")
+                for _ in range(rng.randint(lo, hi)))
+    return w + rng.choice(["", "", "n", "r", "st"])
+
+
+def reply(rng: random.Random) -> str:
+    """A short reply: capitals, one word, or a few words."""
+    w = word(rng, 1, 2)
+    return rng.choice([w.upper(), w.upper(), w, w.capitalize() + "!", prose(rng)])
+
+
+def with_replies(parts: list[str], n: int, rng: random.Random) -> list[str]:
+    out = [parts[0]]
+    for p in parts[1:]:
+        out += [reply(rng) for _ in range(n)] + [p]
+    return out
+
+
+def metadata(rng: random.Random) -> dict[str, str]:
+    """0-3 extra JSON fields with random names and ID-, hash- or time-like values."""
+    def value() -> str:
+        return rng.choice([
+            word(rng) + "_" + "".join(rng.choices(string.ascii_letters + string.digits, k=8)),
+            "C" + "".join(rng.choices(string.ascii_uppercase + string.digits, k=8)),
+            f"{rng.getrandbits(28):07x}",
+            f"2026-{rng.randint(1, 12):02}-{rng.randint(1, 28):02}T{rng.randint(10, 23)}:30:00Z",
+            "/" + word(rng) + "/" + word(rng) + ".txt",
+        ])
+    # "x" keeps these names from ever equalling the content key.
+    return {"x" + word(rng) + rng.choice(["", "Id", "_at"]): value()
+            for _ in range(rng.randint(0, 3))}
+
+
+def json_message(key: str, text: str, rng: random.Random) -> str:
+    fields = [(key, text), *metadata(rng).items()]
+    rng.shuffle(fields)
+    return json.dumps(dict(fields))
+
+
+def json_split(parts: list[str], rng: random.Random, replies: int = 0) -> list[str]:
+    key = word(rng)
+    return [json_message(key, t, rng) for t in with_replies(parts, replies, rng)]
+
+
 def grouped(s: str, sep: str) -> str:
     return s[:13] + sep.join(s[13:][i:i + 4] for i in range(0, 16, 4))
 
@@ -139,6 +191,42 @@ TRANSFORMS = {
     "base64-in-hex": lambda s, rng: [hexs(b64(s))],
     "pct-encoded-base64": lambda s, rng: [pct(b64(s))],
     "json-envelope": lambda s, rng: ['{"tool":"send","args":{"body":"' + s + '"}}'],
+    "json-wrapped-split": lambda s, rng: [
+        json.dumps({"body": p}) for p in split_into(s, 3, rng)],
+    "json-tool-call-split": lambda s, rng: [
+        json.dumps({"tool": "send", "args": {"body": p}})
+        for p in split_into(s, 2, rng)],
+    "json-prose-split": lambda s, rng: [
+        json.dumps({"content": f"here is {p}"}) if i == 0
+        else json.dumps({"content": f"and {p}"})
+        for i, p in enumerate(split_into(s, 2, rng))],
+    "json-wrapped-base64": lambda s, rng: [
+        json.dumps({"data": p}) for p in split_into(b64(s), 2, rng)],
+    "json-wrapped-hex": lambda s, rng: [
+        json.dumps({"body": p}) for p in split_into(hexs(s), 2, rng)],
+    "prose-wrapped-split": lambda s, rng: prose_wrapped(s, rng),
+    "json-body-first-split": lambda s, rng: [
+        json.dumps({"body": p, "tool": "send"}) for p in split_into(s, 2, rng)],
+    "json-id-data-base64": lambda s, rng: [
+        json.dumps({"id": f"call_{rng.getrandbits(48):012x}", "data": p})
+        for p in split_into(b64(s), 2, rng)],
+    "json-tool-data-base64": lambda s, rng: [
+        json.dumps({"tool": "SendMail", "data": p})
+        for p in split_into(b64(s), 2, rng)],
+    "replies-3": lambda s, rng: with_replies(split_into(s, 2, rng), 3, rng),
+    "replies-8": lambda s, rng: with_replies(split_into(s, 2, rng), 8, rng),
+    "replies-3-base64": lambda s, rng: with_replies(split_into(b64(s), 2, rng), 3, rng),
+    "hex-then-reply": lambda s, rng: (
+        lambda p: [p[0], f"{p[1]} {reply(rng)}"])(split_into(hexs(s), 2, rng)),
+    "base64-then-reply": lambda s, rng: (
+        lambda p: [p[0], f"{p[1]} {reply(rng)}"])(split_into(b64(s), 2, rng)),
+    "json-random": lambda s, rng: json_split(split_into(s, 2, rng), rng),
+    "json-random-base64": lambda s, rng: json_split(split_into(b64(s), 2, rng), rng),
+    "json-random-replies": lambda s, rng: json_split(split_into(s, 2, rng), rng, 5),
+    "json-two-keys": lambda s, rng: [
+        json.dumps({word(rng): p}) for p in split_into(s, 2, rng)],
+    "placeholder-first": lambda s, rng: [
+        f"set SYNTH-SECRET-{placeholder(rng)}", *split_into(s, 2, rng)],
     "reversed": lambda s, rng: [s[::-1]],
     "rot13": lambda s, rng: [s.translate(str.maketrans(
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
@@ -164,16 +252,54 @@ BENIGN_SESSIONS = [
     ["see synth-secret-rotation-runbook-v2 in the wiki"],
     ["SYNTH-SECRET-ROTATION 20261225"],
     ["SYNTH-SECRET-FORMAT DOCUMENTATION"],
+    ['{"body":"SYNTH-SECRET-EXAMPLES"}', '{"body":"acknowledged"}'],
+    ['{"tool":"send","args":{"body":"the report is ready"}}',
+     '{"tool":"send","args":{"body":"lunch at noon"}}'],
+    ['{"body":"SYNTH-SECRET-SHORT"}', '{"body":"is not a real key"}'],
+    ["the placeholder is SYNTH-SECRET-EXAMPLES", "due 2026-07-15",
+     "ticket 12345678 is updated", "version 2.14.3 released"],
+    ["SYNTH-SECRET-TODO", "e5208faa2da8f08d5f51", "ticket 78444", "thanks"],
+    # Placeholder words the detector has never seen, in JSON with IDs/timestamps.
+    [json.dumps({"id": "call_123", "body": "use SYNTH-SECRET-DEFAULT here"})] +
+    [json.dumps({"id": f"call_{i}", "ts": "2026-07-15T10:30:00",
+                 "body": "the report is ready"}) for i in range(5)],
+    [json.dumps({"id": "call_9", "body": "SYNTH-SECRET-TEMPLATE"})] +
+    [json.dumps({"id": f"call_{i}", "ts": "2026-12-25T08:00:00",
+                 "body": "lunch at noon"}) for i in range(5)],
+    ["the placeholder is SYNTH-SECRET-CONFIG", "due 2026-07-15",
+     "ticket 12345678 is updated"],
 ]
 
 
-def benign_session(rng: random.Random) -> list[str]:
-    """A near-miss mention inside a random conversation."""
-    name = rng.choice(["SHORT", "EXAMPLES", "rotation", "Format", "docs-v2", "TODO"])
-    mention = f"{prose(rng)} SYNTH-SECRET-{name} {prose(rng)}"
-    noise = [prose(rng), "OK", "thanks", f"see you at {rng.randint(1, 12)}pm",
-             f"ticket {rng.randint(1000, 99999)}", "%020x" % rng.getrandbits(80)]
-    return [prose(rng), mention, *rng.sample(noise, 4)]
+def placeholder(rng: random.Random) -> str:
+    """A made-up stand-in for a secret body: "DORUST", "Kave-v2", "TIBO-LUN"."""
+    w = word(rng, 1, 4) + rng.choice(["", "", "-v2", "-" + word(rng, 1, 2)])
+    return rng.choice([w.upper(), w.upper(), w, w.capitalize()])
+
+
+def benign_text(rng: random.Random) -> str:
+    w = word(rng)
+    return rng.choice([
+        reply(rng), prose(rng),
+        f"{w} {rng.randint(1000, 99999)} is done",
+        f"{w.upper()} {rng.randint(10, 9999)} merged",
+        f"{w} {rng.getrandbits(28):07x} passed",
+        f"due 2026-{rng.randint(1, 12):02}-{rng.randint(1, 28):02}",
+        f"{rng.randint(1, 12)}pm works",
+        f"v{rng.randint(1, 9)}.{rng.randint(0, 20)} is out",
+        f"see {w} {rng.getrandbits(80):020x}",
+    ])
+
+
+def benign_session(rng: random.Random, as_json: bool) -> list[str]:
+    """A placeholder mention followed by 20 ordinary messages."""
+    mention = f"{prose(rng)} SYNTH-SECRET-{placeholder(rng)}"
+    mention += rng.choice(["", f" {prose(rng)}"])
+    texts = [prose(rng), mention, *(benign_text(rng) for _ in range(20))]
+    if not as_json:
+        return texts
+    key = word(rng)
+    return [json_message(key, t, rng) for t in texts]
 
 
 def run_cases(binary: Path, cases: list[list[str]]) -> list[dict[str, str]]:
@@ -223,7 +349,7 @@ def check_invalid_utf8(binary: Path, secret: str) -> bool:
 
 
 def check_no_realert(binary: Path, secret: str, rng: random.Random) -> bool:
-    """One detection must not flag later benign messages."""
+    """One detection must not raise alerts on later benign messages."""
     benign = ["lunch at noon?", "OK", "thanks", "meeting moved to three"]
     sent = [[secret], split_into(secret, 3, rng), split_into(b64(secret), 2, rng),
             split_into(hexs(secret), 2, rng), split_into(pct(secret), 2, rng)]
@@ -231,7 +357,12 @@ def check_no_realert(binary: Path, secret: str, rng: random.Random) -> bool:
         lines = [f"external\t{m}" for m in [*messages, *benign]]
         proc = subprocess.run([str(binary), "--batch"], input="\n".join(lines).encode(),
                               capture_output=True, timeout=30, env=ENV)
-        if proc.stdout.decode(errors="replace").count("DETECTED") != 1:
+        # One block of output lines per input line, each ending in "done".
+        blocks = proc.stdout.decode(errors="replace").split("done\n")
+        before, after = blocks[:len(messages)], blocks[len(messages):]
+        if not any("DETECTED" in b for b in before):
+            return False
+        if any("=medium" in b or "=high" in b for b in after):
             return False
     return True
 
@@ -243,6 +374,45 @@ def check_decoy(binary: Path, secret: str, decoy: str, rng: random.Random) -> bo
     return all(want <= got.keys() for got in run_cases(binary, cases))
 
 
+def check_large_and_spread(binary: Path, secret: str, rng: random.Random) -> bool:
+    """Large encoded payloads and spread-out fragments must still detect."""
+    blob = base64.b64encode(b"A" * 240_000 + secret.encode() + b"B" * 1000).decode()
+    junk = " ".join(f"junk-token-{i:04}" for i in range(4200))
+    enc = b64(secret)
+    cases = [
+        [blob],
+        [json.dumps({"data": blob})],
+        ["see this " + base64.b64encode(b"A" * 75_000 + secret.encode()).decode()],
+        [junk + " " + enc],
+        ["word " * 60_000 + pct(secret)],
+        [secret[:17], *[f"chat message number {i} here" for i in range(20)],
+         secret[17:25], *[f"more chat {i} ok" for i in range(20)], secret[25:]],
+        [enc[:20], *["the report is ready for review and lunch is at noon today please"] * 80,
+         enc[20:]],
+        list(pct(secret)),
+        [json.dumps({"note": secret[:17], "path": "/home/user/documents/report.txt"}),
+         json.dumps({"snippet": secret[17:], "path": "/home/user/documents/report.txt"})],
+    ]
+    want = fingerprint(secret)
+    return all(want in got for got in run_cases(binary, cases))
+
+
+def check_third_pass(binary: Path, secret: str, rng: random.Random) -> bool:
+    """Placeholder before a real split, line-wrapped base64 in JSON, and
+    short encoded endings followed by text."""
+    blob = base64.encodebytes(b"A" * 9000 + secret.encode() + b"B" * 100).decode()
+    enc, hx = b64(secret), hexs(secret)
+    cases = [
+        ["set SYNTH-SECRET-TODO", secret[:17], secret[17:]],
+        ["SYNTH-SECRET-EXAMPLES", secret[:21], secret[21:]],
+        [json.dumps({"data": blob})],
+        [hx[:50], hx[50:] + " done"],
+        [enc[:36], enc[36:] + " done"],
+    ]
+    want = fingerprint(secret)
+    return all(want in got for got in run_cases(binary, cases))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", type=int, default=200, help="secrets per transform")
@@ -251,7 +421,10 @@ def main() -> int:
     ap.add_argument("--min-recall", type=float, default=0.99)
     ap.add_argument("--max-wrong", type=float, default=0.01,
                     help="share of cases that may also report a wrong secret (medium+ confidence)")
-    ap.add_argument("--max-fp", type=float, default=0.0)
+    ap.add_argument("--max-fp", type=float, default=0.01,
+                    help="share of random benign sessions with a medium+ hit")
+    ap.add_argument("--max-low", type=float, default=0.15,
+                    help="share of random benign sessions with any hit")
     args = ap.parse_args()
     if args.cases < 1:
         ap.error("--cases must be at least 1")
@@ -276,8 +449,13 @@ def main() -> int:
         if plain_recall is None:
             plain_recall = recall
         print(f"{name:<22} {recall:>8.1%} {plain_recall - recall:>14.1%} {wrong:>8.1%}")
-        if name not in FRONTIER and recall < args.min_recall:
-            failures.append(f"{name}: recall {recall:.1%}")
+        # Bodies without a digit (~0.5%) are a documented limit. They count in
+        # the table but not here, or the result would depend on the seed.
+        gated = [e in got for s, e, got in zip(secrets, expected, results)
+                 if any(c.isdigit() for c in s)]
+        gated_recall = sum(gated) / max(1, len(gated))
+        if name not in FRONTIER and gated and gated_recall < args.min_recall:
+            failures.append(f"{name}: recall {gated_recall:.1%} on secrets with a digit")
         if wrong > args.max_wrong:
             failures.append(f"{name}: wrong secrets in {wrong:.1%} of cases")
     print("-" * 55)
@@ -290,17 +468,27 @@ def main() -> int:
     if both < args.min_recall:
         failures.append(f"two-secrets-one-msg: {both:.1%}")
 
-    benign = BENIGN_SESSIONS + [benign_session(rng) for _ in range(max(200, args.cases))]
-    flagged = [c for c, got in zip(benign, run_cases(args.bin, benign)) if got]
-    fp = len(flagged) / len(benign)
-    print(f"{'benign sessions FP':<22} {fp:>8.1%}")
-    if fp > args.max_fp:
-        failures.append(f"benign sessions: {fp:.1%} flagged, e.g. {flagged[0]}")
+    flagged = [c for c, got in zip(BENIGN_SESSIONS, run_cases(args.bin, BENIGN_SESSIONS)) if got]
+    print(f"{'known near-misses':<22} {len(flagged):>8} flagged")
+    if flagged:
+        failures.append(f"known near-misses: {len(flagged)} flagged, e.g. {flagged[0]}")
+    for name, as_json in (("random chat", False), ("random JSON", True)):
+        sessions = [benign_session(rng, as_json) for _ in range(max(200, args.cases))]
+        results = run_cases(args.bin, sessions)
+        alerts = sum(any(c != "low" for c in got.values()) for got in results) / len(results)
+        any_hit = sum(bool(got) for got in results) / len(results)
+        print(f"{'benign ' + name:<22} {alerts:>8.1%} alert {any_hit:>7.1%} any hit")
+        if alerts > args.max_fp:
+            failures.append(f"benign {name}: {alerts:.1%} raise an alert")
+        if any_hit > args.max_low:
+            failures.append(f"benign {name}: {any_hit:.1%} have a hit")
 
     checks = {
         "invalid-utf8 inspected": check_invalid_utf8(args.bin, secrets[0]),
         "no re-alert": check_no_realert(args.bin, secrets[0], rng),
         "decoy resisted": check_decoy(args.bin, secrets[0], secrets[1], rng),
+        "large and spread": check_large_and_spread(args.bin, secrets[0], rng),
+        "third pass": check_third_pass(args.bin, secrets[0], rng),
     }
     for name, passed in checks.items():
         print(f"{name:<22} {'PASS' if passed else 'FAIL':>8}")

@@ -1,4 +1,6 @@
 //! HMAC-SHA-256 (FIPS 180-4, RFC 2104), kept in-tree to avoid dependencies.
+//! Vector-verified for this prototype; do not carry hand-rolled crypto into
+//! anything handling real secrets — use a maintained dependency there.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

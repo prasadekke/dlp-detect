@@ -8,11 +8,17 @@
 //!      match looks like a secret rather than joined-up prose.
 //!   3. Session fragment reassembly: bounded per-destination history. A message
 //!      alerts only if it contains or completes a secret, so earlier detections
-//!      neither re-alert nor hide fragments that are still in flight.
+//!      neither re-alert nor hide fragments that are still in flight. Fragments
+//!      wrapped in their own JSON (the usual agent tool-call shape) are
+//!      unwrapped to their string values first.
+//!
+//! Confidence policy: `High` and `Medium` are alerts. `Low` is log-only —
+//! record it for tuning, never block or page on it alone.
 //!
 //! Synthetic data only. No network, no external crates.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 mod hmac;
 pub use hmac::hmac_sha256;
@@ -65,7 +71,7 @@ const PREFIX_CHARS: &[u8] = b"SYNTHSECRET";
 const SECRET_BODY_LEN: usize = 16;
 const MATCH_LEN: usize = PREFIX_CHARS.len() + SECRET_BODY_LEN;
 /// How far a joined match may stop short of the end of its last token.
-const MAX_JOINED_OVERRUN: usize = 8;
+const MAX_JOINED_OVERRUN: usize = 4;
 /// Consecutive unrelated messages tolerated between two fragments.
 const MAX_CHATTER: usize = 32;
 
@@ -205,19 +211,35 @@ fn b64_val(c: u8) -> Option<u8> {
 /// Decode base64 (standard or URL-safe, padding optional). A lone trailing
 /// character holds only 6 bits, so it is ignored rather than guessed at.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(s.len());
-    for b in s.bytes().filter(|b| *b != b'=') {
-        vals.push(b64_val(b)? as u32);
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut n = 0usize;
+    let mut count = 0usize;
+    for b in s.bytes() {
+        if b == b'=' {
+            continue;
+        }
+        acc = (acc << 6) | b64_val(b)? as u32;
+        n += 1;
+        count += 1;
+        if n == 4 {
+            out.push((acc >> 16) as u8);
+            out.push((acc >> 8) as u8);
+            out.push(acc as u8);
+            acc = 0;
+            n = 0;
+        }
     }
-    if vals.len() < 8 {
+    if count < 8 {
         return None;
     }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        let n = chunk.iter().enumerate().fold(0, |n, (i, v)| n | v << (18 - 6 * i));
-        for i in 0..chunk.len() - 1 {
-            out.push((n >> (16 - 8 * i)) as u8);
-        }
+    // A lone trailing character holds only 6 bits: ignore it rather than
+    // guessing a byte. Two or three trailing characters hold one or two.
+    if n == 2 {
+        out.push((acc >> 4) as u8);
+    } else if n == 3 {
+        out.push((acc >> 10) as u8);
+        out.push((acc >> 2) as u8);
     }
     Some(out)
 }
@@ -226,18 +248,103 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     let b = s.as_bytes();
-    if b.len() < 16 || b.len() % 2 != 0 || !b.iter().all(|c| c.is_ascii_hexdigit()) {
+    if b.len() < 16 || b.len() % 2 != 0 {
         return None;
     }
-    (0..b.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(std::str::from_utf8(&b[i..i + 2]).ok()?, 16).ok())
-        .collect()
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.as_chunks::<2>().0 {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Does the text end inside a percent-escape (`%` or `%4` of `%4C`)?
+fn ends_mid_escape(s: &str) -> bool {
+    let b = s.as_bytes();
+    match b.len() {
+        0 => false,
+        _ if b[b.len() - 1] == b'%' => true,
+        _ if b.len() >= 2 && b[b.len() - 2] == b'%' && b[b.len() - 1].is_ascii_hexdigit() => true,
+        _ => false,
+    }
 }
 
 fn is_b64_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
 }
+
+/// Extract `(key, value)` string pairs from JSON-ish text. A string followed
+/// by `:` is a key; strings after it are its values (so array items share the
+/// key). Values are unescaped. This is a scanner, not a parser: it tolerates
+/// truncation and nesting.
+fn json_string_values(text: &str) -> Vec<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut key = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        // Scan one quoted string, honouring backslash escapes.
+        let start = i + 1;
+        let mut j = start;
+        while j < bytes.len() && bytes[j] != b'"' {
+            j += if bytes[j] == b'\\' { 2 } else { 1 };
+        }
+        if j >= bytes.len() {
+            break; // unterminated string: nothing trustworthy after it
+        }
+        let value = json_unescape(&text[start..j]);
+        i = j + 1;
+        let next = bytes[i..].iter().find(|b| !b.is_ascii_whitespace());
+        if next == Some(&b':') {
+            key = value;
+        } else {
+            out.push((key.clone(), value));
+        }
+    }
+    out
+}
+
+/// The fields a message contributes to reassembly, as `(key, text)`. Every JSON
+/// string value is a field of its own, including values inside a JSON document
+/// that is itself a string (tool-call `arguments`). A plain message is one
+/// field without a key.
+fn canonical_fields(payload: &str) -> Vec<(Option<String>, String)> {
+    fn unwrap(text: &str, depth: usize, out: &mut Vec<(Option<String>, String)>) -> bool {
+        if depth == 0 || !text.starts_with(['{', '[']) {
+            return false;
+        }
+        let values = json_string_values(text);
+        for (key, value) in &values {
+            if !unwrap(value.trim(), depth - 1, out) {
+                out.push((Some(key.to_ascii_lowercase()), strip_label(value).to_string()));
+            }
+        }
+        !values.is_empty()
+    }
+    let raw = strip_invisible(payload);
+    let mut fields = Vec::new();
+    if !unwrap(raw.trim(), 3, &mut fields) {
+        fields.push((None, strip_label(&raw).to_string()));
+    }
+    fields
+}
+
+/// Views that run separate JSON fields together. They catch a secret split over
+/// two fields, but also invent matches, so their hits are only ever low.
+const JSON_VALUES: &str = "plain>json-values";
+const JSON_STREAM: &str = "json-stream";
 
 // ---------- token-stream detector ----------
 
@@ -259,7 +366,14 @@ struct CharInfo {
 fn tokenise(text: &str) -> Vec<CharInfo> {
     let mut out = Vec::new();
     let mut boundary = Boundary::Space; // start of text
-    for c in strip_invisible(text).chars() {
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        ) {
+            continue;
+        }
         if c.is_ascii_alphanumeric() {
             out.push(CharInfo { ch: c as u8, boundary });
             boundary = Boundary::None;
@@ -272,12 +386,14 @@ fn tokenise(text: &str) -> Vec<CharInfo> {
     out
 }
 
-/// One message as the matcher sees it.
+/// One field of a message as the matcher sees it.
 #[derive(Debug, Clone, Default)]
 struct Stream {
     chars: Vec<CharInfo>,
-    /// Holds a detection of its own, so it may be a decoy between fragments.
+    /// The message holds a detection of its own, so it may be a decoy.
     had_hit: bool,
+    /// JSON key of the field; None for a plain message.
+    key: Option<String>,
 }
 
 impl Stream {
@@ -286,96 +402,225 @@ impl Stream {
         &self.chars[..end.map_or(self.chars.len(), |e| e + 1)]
     }
 
-    /// Could this message continue a secret body?
-    fn joinable(&self) -> bool {
-        let t = self.first_token();
-        t.len() == self.chars.len()
-            || t.len() == 1
+    /// Where a fragment may continue in this field: at its start, or as its
+    /// last word ("and the rest is 1234EFGH"). Anywhere else, ticket numbers and
+    /// dates in ordinary text would complete placeholders.
+    fn continuation_starts(&self) -> impl Iterator<Item = usize> {
+        let last = self.chars.iter().rposition(|c| c.boundary == Boundary::Space);
+        let first = (!self.chars.is_empty()).then_some(0);
+        first.into_iter().chain(last.filter(|l| *l > 0))
+    }
+
+    /// Could the token at `start` continue a secret body? Lower-case words can
+    /// only do so as a whole field.
+    fn joinable(&self, start: usize) -> bool {
+        let t = &self.chars[start..];
+        let len = t.iter().skip(1).take_while(|c| c.boundary == Boundary::None).count() + 1;
+        let whole = start == 0 && len == t.len();
+        let t = &t[..len];
+        whole
+            || len == 1
             || t.iter().any(|c| c.ch.is_ascii_digit())
             || t.iter().all(|c| c.ch.is_ascii_uppercase())
     }
 
-    /// Could this message be chatter between two fragments?
+    /// A single token, as an ID or a bare fragment would be.
+    fn is_single_word(&self) -> bool {
+        self.chars.iter().skip(1).all(|c| c.boundary != Boundary::Space)
+    }
+
+    /// Could this field be chatter between two fragments?
     fn skippable(&self) -> bool {
         let t = self.first_token();
         self.had_hit || t.len() < self.chars.len() || !t.iter().any(|c| c.ch.is_ascii_digit())
     }
 }
 
-/// Position of a matched character: (message index, character index).
+/// Position of a matched character: (stream index, character index).
 type Pos = (usize, usize);
 
-/// Finds secrets that may continue across messages. Whether a match can be
-/// completed from (message, chars matched) does not depend on how it got there,
-/// so failures are memoised and the search stays linear in the history.
+/// One way to complete a match: a run of characters in one stream, then the
+/// rest in later messages. Shared, so alternatives cost nothing to extend.
+struct Completion {
+    stream: usize,
+    start: usize,
+    len: usize,
+    next: Option<Rc<Completion>>,
+}
+
+/// Completions kept per state, most plausible first. Because costs add up along
+/// the path, the best overall completions always survive this cut, however
+/// much chatter there is to combine.
+const MAX_COMPLETIONS: usize = 6;
+const COST_OVERRUN: u32 = 1000;
+const COST_OTHER_KEY: u32 = 20;
+const COST_LAST_WORD: u32 = 10;
+const COST_WORD: u32 = 5;
+const COST_PIECE: u32 = 1;
+
+/// Completions with their total cost, cheapest first. Shared between states.
+type Ranked = Rc<Vec<(u32, Rc<Completion>)>>;
+
+/// Finds secrets that continue across messages. Which completions exist from
+/// (stream, start, characters matched) does not depend on the text matched
+/// earlier, so they are memoised. Grading does depend on it, so every completion
+/// is graded afresh against the full match.
 struct Matcher<'a> {
-    msgs: &'a [&'a Stream],
-    exact: bool,
-    /// Indexed by message * MATCH_LEN + chars matched.
-    failed: Vec<bool>,
+    streams: &'a [&'a Stream],
+    /// Message index of each stream; a match must end in the newest message.
+    msg_of: &'a [usize],
+    completions: HashMap<(usize, usize, usize), Ranked>,
+    jumps: HashMap<(usize, usize), Ranked>,
 }
 
 impl Matcher<'_> {
-    fn new<'a>(msgs: &'a [&'a Stream], exact: bool) -> Matcher<'a> {
-        Matcher { msgs, exact, failed: vec![false; msgs.len() * MATCH_LEN] }
+    fn new<'a>(streams: &'a [&'a Stream], msg_of: &'a [usize]) -> Matcher<'a> {
+        Matcher { streams, msg_of, completions: HashMap::new(), jumps: HashMap::new() }
     }
 
-    /// Extend `path` from character `i` of message `m`. On success `path` holds
-    /// a full match ending in the newest message.
-    fn extend(&mut self, m: usize, mut i: usize, path: &mut Vec<Pos>) -> Option<Confidence> {
-        let depth = path.len();
-        let chars = &self.msgs[m].chars;
-        while path.len() < MATCH_LEN && i < chars.len() {
-            if let Some(want) = PREFIX_CHARS.get(path.len()) {
-                if chars[i].ch.to_ascii_uppercase() != *want {
-                    path.truncate(depth);
-                    return None;
+    /// The best full match starting at character `i` of stream `s`. Matches
+    /// that end with their last token are preferred to ones that stop inside it.
+    fn find(&mut self, s: usize, i: usize) -> Option<(Confidence, Vec<Pos>)> {
+        let mut best: Option<(bool, Confidence, Vec<Pos>)> = None;
+        for (_, completion) in self.complete(s, i, 0).iter() {
+            let mut path = Vec::with_capacity(MATCH_LEN);
+            let mut next = Some(completion);
+            while let Some(c) = next {
+                path.extend((c.start..c.start + c.len).map(|i| (c.stream, i)));
+                next = c.next.as_ref();
+            }
+            let &(last, end) = path.last()?;
+            let overrun = overrun(&self.streams[last].chars, end + 1);
+            if let Some(confidence) = grade(self.streams, self.msg_of, &path, overrun) {
+                let exact = overrun == 0;
+                if best.as_ref().is_none_or(|(e, c, _)| (exact, confidence) > (*e, *c)) {
+                    best = Some((exact, confidence, path));
                 }
             }
-            path.push((m, i));
-            i += 1;
         }
-        if path.len() == MATCH_LEN {
-            if m + 1 == self.msgs.len() {
-                // Counted only as far as `grade` cares, so long tokens stay cheap.
-                let overrun = chars[i..]
-                    .iter()
-                    .take(MAX_JOINED_OVERRUN + 1)
-                    .take_while(|c| c.boundary == Boundary::None)
-                    .count();
-                if (overrun == 0) == self.exact {
-                    if let Some(confidence) = grade(self.msgs, path, overrun) {
-                        return Some(confidence);
+        best.map(|(_, confidence, path)| (confidence, path))
+    }
+
+    fn complete(&mut self, s: usize, i: usize, matched: usize) -> Ranked {
+        let key = (s, i, matched);
+        if let Some(known) = self.completions.get(&key) {
+            return known.clone();
+        }
+        let chars = &self.streams[s].chars;
+        let len = (chars.len() - i).min(MATCH_LEN - matched);
+        let run = &chars[i..i + len];
+        let prefix_ok = run
+            .iter()
+            .zip(PREFIX_CHARS.iter().skip(matched))
+            .all(|(c, want)| c.ch.to_ascii_uppercase() == *want);
+        let mut results = Vec::new();
+        if prefix_ok && matched + len == MATCH_LEN {
+            if self.msg_of.last() == Some(&self.msg_of[s]) {
+                let cost = if overrun(chars, i + len) > 0 { COST_OVERRUN } else { 0 };
+                results.push((cost, Rc::new(Completion { stream: s, start: i, len, next: None })));
+            }
+        } else if prefix_ok {
+            for (cost, next) in self.jump(s, matched + len).iter() {
+                let next = Some(next.clone());
+                results.push((*cost, Rc::new(Completion { stream: s, start: i, len, next })));
+            }
+        }
+        let results = Rc::new(results);
+        self.completions.insert(key, results.clone());
+        results
+    }
+
+    /// How contrived it is to continue from stream `s` with `next`.
+    fn join_cost(&self, s: usize, matched: usize, next: &Completion) -> u32 {
+        let to = self.streams[next.stream];
+        let run = &to.chars[next.start..next.start + next.len];
+        let mut cost = COST_PIECE;
+        if matched >= PREFIX_CHARS.len() && run.len() > 1 && is_alpha(run) {
+            cost += COST_WORD; // more likely a reply than a fragment
+        }
+        if next.start > 0 {
+            cost += COST_LAST_WORD;
+        }
+        if to.key != self.streams[s].key {
+            cost += COST_OTHER_KEY;
+        }
+        cost
+    }
+
+    /// Completions continuing from stream `s` in a later message, with at most
+    /// MAX_CHATTER unrelated messages in the gap. Most plausible first, with
+    /// the cost including the jump itself.
+    fn jump(&mut self, s: usize, matched: usize) -> Ranked {
+        if let Some(known) = self.jumps.get(&(s, matched)) {
+            return known.clone();
+        }
+        let from = self.streams[s];
+        let message = self.msg_of[s];
+        let mut best: Vec<(u32, Rc<Completion>)> = Vec::with_capacity(MAX_COMPLETIONS + 1);
+        let mut blocked_after = usize::MAX;
+        for t in s + 1..self.streams.len() {
+            let to = self.streams[t];
+            let m = self.msg_of[t];
+            if m > message + MAX_CHATTER + 1 || m > blocked_after {
+                break;
+            }
+            let same_key = to.key == from.key;
+            // Another key's value can only be a bare fragment, not a sentence.
+            if m == message || to.chars.is_empty() || (!same_key && !to.is_single_word()) {
+                continue;
+            }
+            for start in to.continuation_starts() {
+                if matched < PREFIX_CHARS.len() || to.joinable(start) {
+                    for (next_cost, next) in self.complete(t, start, matched).iter() {
+                        let full = best.len() == MAX_COMPLETIONS;
+                        if full && *next_cost >= best[MAX_COMPLETIONS - 1].0 {
+                            break; // the rest cost at least as much
+                        }
+                        let cost = next_cost + self.join_cost(s, matched, next);
+                        let at = best.partition_point(|(c, _)| *c <= cost);
+                        best.insert(at, (cost, next.clone()));
+                        best.truncate(MAX_COMPLETIONS);
                     }
                 }
             }
-            path.truncate(depth);
-            return None;
-        }
-        let matched = path.len();
-        for k in (m + 1..self.msgs.len()).take(MAX_CHATTER + 1) {
-            let msg = self.msgs[k];
-            if msg.chars.is_empty() {
-                continue;
-            }
-            let joinable = matched < PREFIX_CHARS.len() || msg.joinable();
-            if joinable && !self.failed[k * MATCH_LEN + matched] {
-                if let Some(confidence) = self.extend(k, 0, path) {
-                    return Some(confidence);
-                }
-                self.failed[k * MATCH_LEN + matched] = true;
-            }
-            if !msg.skippable() {
-                break;
+            if same_key && !to.skippable() {
+                blocked_after = m;
             }
         }
-        path.truncate(depth);
-        None
+        let best = Rc::new(best);
+        self.jumps.insert((s, matched), best.clone());
+        best
     }
 }
 
+/// Messages with any text strictly between those of two streams.
+fn skipped_messages(streams: &[&Stream], msg_of: &[usize], from: usize, to: usize) -> usize {
+    let between = (from + 1..to)
+        .filter(|&t| msg_of[t] != msg_of[from] && msg_of[t] != msg_of[to])
+        .filter(|&t| !streams[t].chars.is_empty());
+    between.map(|t| msg_of[t]).collect::<HashSet<_>>().len()
+}
+
+/// How far the token continues past `end`, up to as far as grading cares.
+fn overrun(chars: &[CharInfo], end: usize) -> usize {
+    chars[end..]
+        .iter()
+        .take(MAX_JOINED_OVERRUN + 1)
+        .take_while(|c| c.boundary == Boundary::None)
+        .count()
+}
+
+fn is_alpha(piece: &[CharInfo]) -> bool {
+    piece.iter().all(|c| c.ch.is_ascii_alphabetic())
+}
+
 /// Decide whether a structural match is a secret or joined-up prose.
-fn grade(msgs: &[&Stream], path: &[Pos], overrun: usize) -> Option<Confidence> {
+fn grade(
+    msgs: &[&Stream],
+    msg_of: &[usize],
+    path: &[Pos],
+    overrun: usize,
+) -> Option<Confidence> {
     use Confidence::*;
     let at = |n: usize| {
         let (m, i) = path[n];
@@ -411,6 +656,41 @@ fn grade(msgs: &[&Stream], path: &[Pos], overrun: usize) -> Option<Confidence> {
     let crosses_message = path[0].0 != path[MATCH_LEN - 1].0;
     let joined = pieces.len() > 1 || crosses_message;
 
+    let digits = |p: &[CharInfo]| p.iter().all(|c| c.ch.is_ascii_digit());
+    let body_crosses_message = pieces[1..].iter().any(|p| p[0].boundary == Boundary::Message);
+
+    // How the match moves between messages.
+    let jumps: Vec<(Pos, Pos)> =
+        path.windows(2).filter(|w| w[0].0 != w[1].0).map(|w| (w[0], w[1])).collect();
+    let skipped = jumps.iter().any(|(a, b)| skipped_messages(msgs, msg_of, a.0, b.0) > 0);
+    // Continuing under another key, or as the last word of a sentence, is weak
+    // evidence, so it must be the only jump of the match. An ID under another
+    // key can look just like a fragment, so that never alerts; a last word does
+    // if every part of the body looks random.
+    let other_key = jumps.iter().any(|(a, b)| msgs[a.0].key != msgs[b.0].key);
+    let last_word = jumps.iter().any(|(_, b)| b.1 > 0);
+    let has = |p: &[CharInfo], f: fn(&u8) -> bool| p.iter().any(|c| f(&c.ch));
+    if other_key || last_word {
+        let number = pieces.last().is_some_and(|p| digits(p))
+            && body.iter().rev().take_while(|c| c.ch.is_ascii_digit()).count() >= 6;
+        if jumps.len() > 1 || overrun > 0 || number {
+            return None;
+        }
+        let random = |p: &&[CharInfo]| {
+            has(p, u8::is_ascii_digit) && has(p, u8::is_ascii_uppercase)
+        };
+        if other_key || !pieces.iter().all(random) {
+            confidence = Low;
+        }
+    }
+    // Fragments of one secret share its case and nearly always hold a digit
+    // somewhere. Without that, only accept messages sent back to back.
+    if body_crosses_message && (skipped || other_key || last_word) {
+        let mixed_case = has_lower && has(&body, u8::is_ascii_uppercase);
+        if mixed_case || !has_digit {
+            return None;
+        }
+    }
     // Stopping mid-token: a random body has digits; a long word does not.
     if overrun > 0 {
         if !has_digit || (joined && overrun > MAX_JOINED_OVERRUN) {
@@ -426,18 +706,34 @@ fn grade(msgs: &[&Stream], path: &[Pos], overrun: usize) -> Option<Confidence> {
         });
     }
 
-    let alpha = |p: &[CharInfo]| p.iter().all(|c| c.ch.is_ascii_alphabetic());
-    let digits = |p: &[CharInfo]| p.iter().all(|c| c.ch.is_ascii_digit());
+    let alpha = is_alpha;
+    let ambiguous = |p: &[CharInfo]| {
+        p.len() > 1 && alpha(p) && p[0].boundary == Boundary::Message
+    };
+    // Several capital-letter words picked from among other messages: any long
+    // enough chat contains some that add up to the right length.
+    if skipped && pieces.iter().filter(|p| ambiguous(p)).count() > 1 {
+        return None;
+    }
+    // "CUMO 5502 merged" is a sentence, not a fragment.
+    if pieces.windows(2).any(|w| ambiguous(w[0]) && w[1][0].boundary == Boundary::Space) {
+        return None;
+    }
     // Words and numbers only, with a real word among them ("ROTATION 20261225").
-    let body_crosses_message = pieces[1..].iter().any(|p| p[0].boundary == Boundary::Message);
-    if !body_crosses_message
-        && pieces.iter().all(|p| alpha(p) || digits(p))
-        && pieces.iter().any(|p| alpha(p) && p.len() >= 5)
+    // Split fragments can look like that by chance, so across messages both
+    // must be long.
+    let (min_word, min_number) = if body_crosses_message { (6, 6) } else { (5, 0) };
+    let number_len: usize = pieces.iter().filter(|p| digits(p)).map(|p| p.len()).sum();
+    if pieces.iter().all(|p| alpha(p) || digits(p))
+        && pieces.iter().any(|p| alpha(p) && p.len() >= min_word)
+        && number_len >= min_number
     {
         return None;
     }
-    // A word that merely runs past the end ("...567" + "ok") completes nothing.
-    if overrun > 0 && pieces.last().is_some_and(|p| alpha(p)) {
+    // Words do not help complete a match that stops inside a token.
+    if overrun > 0
+        && (pieces.last().is_some_and(|p| alpha(p)) || pieces.iter().any(|p| ambiguous(p)))
+    {
         return None;
     }
     // Regular grouping ("abcd 1234 efgh 5678") is a formatting style, not prose.
@@ -479,15 +775,12 @@ fn make_hit(msgs: &[&Stream], path: &[Pos], via: &str, confidence: Confidence) -
 /// Find all secrets inside one stream, with the index each match starts at.
 fn scan_stream(stream: &Stream, via: &str) -> Vec<(usize, Hit)> {
     let msgs = [stream];
+    let msg_of = [0];
     let mut hits = Vec::new();
     let mut i = 0;
     while i + MATCH_LEN <= stream.chars.len() {
         if stream.chars[i].ch.eq_ignore_ascii_case(&PREFIX_CHARS[0]) {
-            let mut path = Vec::with_capacity(MATCH_LEN);
-            let found = Matcher::new(&msgs, true)
-                .extend(0, i, &mut path)
-                .or_else(|| Matcher::new(&msgs, false).extend(0, i, &mut path));
-            if let Some(confidence) = found {
+            if let Some((confidence, path)) = Matcher::new(&msgs, &msg_of).find(0, i) {
                 hits.push((i, make_hit(&msgs, &path, via, confidence)));
                 i += MATCH_LEN;
                 continue;
@@ -499,61 +792,181 @@ fn scan_stream(stream: &Stream, via: &str) -> Vec<(usize, Hit)> {
 }
 
 fn scan_text(text: &str, via: &str) -> Vec<Hit> {
-    let stream = Stream { chars: tokenise(text), had_hit: false };
+    let stream = Stream { chars: tokenise(text), ..Stream::default() };
     scan_stream(&stream, via).into_iter().map(|(_, h)| h).collect()
 }
 
+/// Decoding is chunked with overlap, so a secret inside a large encoded
+/// file is found without decoding it as one view. Total decoded candidate
+/// bytes per payload are budgeted; exceeding the budget is reported as an
+/// incomplete scan rather than silently skipped.
+const DECODE_CHUNK: usize = 64 * 1024;
+const DECODE_OVERLAP: usize = 512;
+const DECODE_BUDGET: usize = 16 * 1024 * 1024;
+
+fn view_hash(s: &str) -> u64 {
+    // FNV-1a; only used to deduplicate decoded views without cloning them.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Overlapping chunks of `text` (char-boundary safe).
+fn chunks(text: &str) -> Vec<&str> {
+    if text.len() <= DECODE_CHUNK {
+        return vec![text];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + DECODE_CHUNK).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        out.push(&text[start..end]);
+        if end == text.len() {
+            break;
+        }
+        start = end - DECODE_OVERLAP;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    out
+}
+
+/// Decode one view into candidate views, charging `budget` for each.
+fn decode_candidates(
+    text: &str,
+    via: &str,
+    budget: &mut usize,
+    incomplete: &mut bool,
+) -> Vec<(String, String)> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    macro_rules! push {
+        ($decoded:expr, $label:expr) => {{
+            let decoded: String = $decoded;
+            if decoded.len() >= 8 {
+                if decoded.len() > *budget {
+                    *incomplete = true;
+                } else {
+                    *budget -= decoded.len();
+                    candidates.push((decoded, $label));
+                }
+            }
+        }};
+    }
+    if text.contains('%') {
+        for chunk in chunks(text) {
+            push!(url_decode(chunk), format!("{via}>url"));
+        }
+    }
+    if text.contains('\\') {
+        for chunk in chunks(text) {
+            push!(json_unescape(chunk), format!("{via}>json"));
+        }
+    }
+    if text.len() > 8192 && (via.contains(">base64") || via.contains(">hex") || via.contains(">url")) {
+        // A large decoded chunk: re-decoding it as encoded data at the next
+        // depth explodes combinatorially. Single-encoding large files are
+        // already covered; nested encoding inside one is a documented limit
+        // (README), and the budget still reports genuinely huge payloads.
+        return candidates;
+    }
+    // Whole-view encoded streams, chunked, at every alignment: a secret in a
+    // large base64/hex file is found wherever it sits, and text before the
+    // blob cannot shift it out of alignment.
+    let is_json = text.trim_start().starts_with(['{', '[']);
+    let via_stream = if is_json { format!("{via}>{JSON_STREAM}") } else { via.to_string() };
+    let b64_stream: String = text.chars().filter(|c| is_b64_char(*c) && *c != '=').collect();
+    if b64_stream.len() >= 16 {
+        for chunk in chunks(&b64_stream) {
+            for start in 0..4.min(chunk.len()) {
+                if let Some(bytes) = base64_decode(&chunk[start..]) {
+                    push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via_stream}>base64"));
+                }
+            }
+        }
+    }
+    let hex_stream: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex_stream.len() >= 16 {
+        for chunk in chunks(&hex_stream) {
+            for start in 0..2.min(chunk.len()) {
+                let end = chunk.len() - (chunk.len() - start) % 2;
+                if let Some(bytes) = hex_decode(&chunk[start..end]) {
+                    push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via_stream}>hex"));
+                }
+            }
+        }
+    }
+    // Individual tokens. '=' ends a token, so "key=<base64>" is decoded from
+    // the right offset; '-'/'_' may be URL-safe base64. Oversized tokens are
+    // already covered by the chunked whole-stream decoding above.
+    let tokens = text
+        .split(|c: char| !is_b64_char(c) || c == '=')
+        .chain(text.split(|c: char| !is_b64_char(c) || matches!(c, '=' | '-' | '_')))
+        .filter(|t| (16..=DECODE_CHUNK).contains(&t.len()));
+    for token in tokens {
+        if let Some(bytes) = base64_decode(token) {
+            push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via}>base64"));
+        }
+        if let Some(bytes) = hex_decode(token) {
+            push!(String::from_utf8_lossy(&bytes).into_owned(), format!("{via}>hex"));
+        }
+        if *incomplete {
+            break;
+        }
+    }
+    candidates
+}
+
 /// Generate decoded views recursively (mixed encodings), depth-capped.
-/// Each view is (text, via-label).
-fn decoded_views(payload: &str) -> Vec<(String, String)> {
+/// Returns the views and whether the decode budget ran out.
+fn decoded_views(payload: &str) -> (Vec<(String, String)>, bool) {
     let mut views: Vec<(String, String)> = vec![(payload.to_string(), "plain".into())];
     let label_free = strip_label(payload);
     if label_free != payload {
         views.push((label_free.to_string(), "plain".into()));
     }
-    let mut seen: HashSet<String> = views.iter().map(|v| v.0.clone()).collect();
-    let mut frontier = views.clone();
+    // JSON-wrapped payload: also scan every unwrapped string value.
+    // JSON: also every string value on its own, and all of them joined.
+    let values: Vec<String> = canonical_fields(payload)
+        .into_iter()
+        .filter_map(|(key, value)| key.map(|_| value))
+        .collect();
+    if !values.is_empty() {
+        // Single values first: when two views decode to the same text, the first
+        // one's label (and so its confidence) is kept.
+        let joined = values.join(" ");
+        let long = values.into_iter().filter(|v| v.len() >= 16);
+        views.extend(long.map(|v| (v, "plain>json".to_string())));
+        views.push((joined, JSON_VALUES.into()));
+    }
+    let mut seen: HashSet<u64> = views.iter().map(|v| view_hash(&v.0)).collect();
+    let mut budget = DECODE_BUDGET;
+    let mut incomplete = false;
+    let mut frontier = std::mem::take(&mut views);
     for _depth in 0..3 {
-        let mut next = Vec::new();
+        let mut next: Vec<(String, String)> = Vec::new();
         for (text, via) in &frontier {
-            let mut candidates: Vec<(String, String)> = vec![
-                (url_decode(text), format!("{via}>url")),
-                (json_unescape(text), format!("{via}>json")),
-            ];
-            // Whole view, then tokens. '=' ends a token, so "key=<base64>" is
-            // decoded from the right offset; '-'/'_' may be URL-safe base64.
-            let whole_b64: String = text.chars().filter(|c| is_b64_char(*c)).collect();
-            let whole_hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            let tokens: Vec<&str> = text
-                .split(|c: char| !is_b64_char(c) || c == '=')
-                .chain(text.split(|c: char| !is_b64_char(c) || matches!(c, '=' | '-' | '_')))
-                .filter(|t| t.len() >= 16)
-                .collect();
-            for cand in std::iter::once(whole_b64.as_str()).chain(tokens.iter().copied()) {
-                if let Some(bytes) = base64_decode(cand) {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    candidates.push((text, format!("{via}>base64")));
-                }
-            }
-            for cand in std::iter::once(whole_hex.as_str()).chain(tokens.iter().copied()) {
-                if let Some(bytes) = hex_decode(cand) {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    candidates.push((text, format!("{via}>hex")));
-                }
-            }
-            for (decoded, label) in candidates {
-                if decoded.len() >= 8 && seen.insert(decoded.clone()) {
+            for (decoded, label) in decode_candidates(text, via, &mut budget, &mut incomplete) {
+                if seen.insert(view_hash(&decoded)) {
                     next.push((decoded, label));
                 }
             }
         }
+        views.extend(frontier);
         if next.is_empty() {
+            frontier = Vec::new();
             break;
         }
-        views.extend(next.iter().cloned());
         frontier = next;
     }
-    views
+    views.extend(frontier);
+    (views, incomplete)
 }
 
 /// Keep the most confident hit per secret, most confident first.
@@ -572,30 +985,68 @@ fn best_hits(hits: impl IntoIterator<Item = Hit>) -> Vec<Hit> {
     hits
 }
 
-/// Scan one payload (all canonical/decoded views). Returns every distinct
-/// secret found, highest confidence first.
+/// Result of scanning one payload.
+pub struct ScanReport {
+    pub hits: Vec<Hit>,
+    /// The decode budget ran out: absence of a hit is not proof of absence.
+    pub incomplete: bool,
+}
+
+/// Scan one payload (all canonical/decoded views).
+pub fn scan_report(payload: &str) -> ScanReport {
+    let (views, incomplete) = decoded_views(payload.trim());
+    let hits = best_hits(views.iter().flat_map(|(view, via)| {
+        let mut hits = scan_text(view, via);
+        if via.starts_with(JSON_VALUES) || via.contains(JSON_STREAM) {
+            hits.iter_mut().for_each(|h| h.confidence = Confidence::Low);
+        }
+        hits
+    }));
+    ScanReport { hits, incomplete }
+}
+
+/// Scan one payload. Returns every distinct secret found, highest confidence
+/// first. Use `scan_report` where an incomplete scan must not pass silently.
 pub fn scan(payload: &str) -> Vec<Hit> {
-    best_hits(decoded_views(payload.trim()).iter().flat_map(|(view, via)| scan_text(view, via)))
+    scan_report(payload).hits
 }
 
 // ---------- session fragment reassembly ----------
 
+/// One field of a message: a JSON string value, or a whole plain message.
 #[derive(Debug)]
-struct Message {
-    /// Label-free text, for reassembling encoded fragments.
+struct Field {
     text: String,
     stream: Stream,
+    /// Cached positions where a secret prefix could start in the stream, so
+    /// reassembly does not rescan the whole history on every message.
+    prefix_starts: Vec<usize>,
 }
 
-impl Message {
-    fn new(payload: &str) -> Self {
-        let text = strip_label(&strip_invisible(payload)).to_string();
-        let stream = Stream { chars: tokenise(&json_unescape(&text)), had_hit: false };
-        Message { text, stream }
+impl Field {
+    fn new(key: Option<String>, text: String) -> Self {
+        let stream = Stream { key, ..Stream::default() };
+        let mut field = Field { text, stream, prefix_starts: Vec::new() };
+        field.rebuild();
+        field
     }
 
-    fn size(&self) -> usize {
-        self.text.len() + 1 // so that empty messages still count
+    /// Derive the stream from the text.
+    fn rebuild(&mut self) {
+        let mut decoded = if self.stream.key.is_some() {
+            self.text.clone() // JSON values are already unescaped
+        } else {
+            json_unescape(&self.text)
+        };
+        if decoded.contains('%') && !ends_mid_escape(&decoded) {
+            // Percent-encoded prose ("acknowledged%20thanks") must tokenise
+            // as prose, not as a digit-bearing fragment candidate. A fragment
+            // ending mid-escape stays encoded here; the encoded-reassembly
+            // path joins it correctly instead of guessing the split byte.
+            decoded = url_decode(&decoded);
+        }
+        self.stream.chars = tokenise(&decoded);
+        self.prefix_starts = prefix_starts(&self.stream.chars);
     }
 
     /// A bare token that is not an ordinary lower-case word.
@@ -603,12 +1054,56 @@ impl Message {
         !self.stream.had_hit
             && !self.text.contains(char::is_whitespace)
             && (self.text.len() == 1
-                || !self.text.bytes().all(|b| b.is_ascii_lowercase() || b",.!?;:'".contains(&b)))
+                || !self
+                    .text
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b",.!?;:'".contains(&b)))
     }
 
-    /// "OK", "Yes": may be a fragment or a reply, so both readings are tried.
-    fn is_short_word(&self) -> bool {
-        self.text.len() <= 4 && self.text.bytes().all(|b| b.is_ascii_alphabetic())
+    /// "OK", "Yes!", "THANKS": may be a fragment or a reply, so both readings
+    /// are tried. Encoded data of any length mixes cases or has digits.
+    fn is_plain_word(&self) -> bool {
+        let w = self.first_word().trim_end_matches(['.', ',', '!', '?', ';', ':']).as_bytes();
+        w.len() > 1
+            && w.iter().all(u8::is_ascii_alphabetic)
+            && (w[1..].iter().all(u8::is_ascii_lowercase) || w.iter().all(u8::is_ascii_uppercase))
+    }
+
+    /// The text as it would continue an encoded fragment: its first word, as in
+    /// "NjdG= thanks". Decoding decides whether that means anything.
+    fn first_word(&self) -> &str {
+        self.text.split_whitespace().next().unwrap_or("")
+    }
+}
+
+#[derive(Debug)]
+struct Message {
+    fields: Vec<Field>,
+}
+
+fn prefix_starts(chars: &[CharInfo]) -> Vec<usize> {
+    (0..chars.len())
+        .filter(|&i| {
+            let avail = chars.len() - i;
+            let check = avail.min(PREFIX_CHARS.len());
+            (check >= 4 || avail < 4)
+                && (0..check).all(|j| chars[i + j].ch.to_ascii_uppercase() == PREFIX_CHARS[j])
+        })
+        .collect()
+}
+
+impl Message {
+    fn new(payload: &str) -> Self {
+        Message {
+            fields: canonical_fields(payload)
+                .into_iter()
+                .map(|(key, text)| Field::new(key, text))
+                .collect(),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.fields.iter().map(|f| f.text.len()).sum::<usize>() + 1
     }
 }
 
@@ -648,23 +1143,36 @@ impl Session {
     /// Inspect one outbound message. Returns the secrets this message contains
     /// or completes (possibly none).
     pub fn inspect(&mut self, destination: &str, payload: &str) -> Vec<Hit> {
-        let own = scan(payload);
+        self.inspect_report(destination, payload).hits
+    }
+
+    /// Like `inspect`, but reports whether the payload scan was incomplete
+    /// (decode budget exhausted), so it never passes silently.
+    pub fn inspect_report(&mut self, destination: &str, payload: &str) -> ScanReport {
+        // Degenerate limits would silently disable reassembly; clamp them.
+        self.max_buffer = self.max_buffer.max(256);
+        self.max_destinations = self.max_destinations.max(1);
+        let report = scan_report(payload);
+        let own = report.hits;
         let mut message = Message::new(payload);
-        message.stream.had_hit = !own.is_empty();
-        // Cut complete secrets out, so what remains can still be a fragment.
-        for (start, _) in scan_stream(&message.stream, "").into_iter().rev() {
-            message.stream.chars.drain(start..start + MATCH_LEN);
-            if let Some(c) = message.stream.chars.get_mut(start) {
-                c.boundary = Boundary::Space;
+        for field in &mut message.fields {
+            field.stream.had_hit = !own.is_empty();
+            // Cut complete secrets out, so what remains can still be a fragment.
+            for (start, _) in scan_stream(&field.stream, "").into_iter().rev() {
+                field.stream.chars.drain(start..start + MATCH_LEN);
+                if let Some(c) = field.stream.chars.get_mut(start) {
+                    c.boundary = Boundary::Space;
+                }
             }
+            field.prefix_starts = prefix_starts(&field.stream.chars);
         }
 
         self.clock += 1;
         let dest = self.destinations.entry(destination.to_string()).or_default();
         dest.last_used = self.clock;
         let mut hits = own;
-        if !dest.messages.is_empty() {
-            hits.extend(encoded_hits(&dest.messages, &message, self.max_buffer));
+        for field in &message.fields {
+            hits.extend(encoded_hits(&dest.messages, field, self.max_buffer));
         }
         dest.messages.push_back(message);
         hits.extend(plain_hits(&mut dest.messages));
@@ -675,14 +1183,15 @@ impl Session {
             total -= dest.messages.pop_front().map_or(0, |m| m.size());
         }
         if total > self.max_buffer {
-            let m = &mut dest.messages[0];
-            let mut cut = m.text.len() - self.max_buffer.min(m.text.len());
-            while !m.text.is_char_boundary(cut) {
-                cut += 1;
+            for field in &mut dest.messages[0].fields {
+                let keep = self.max_buffer.min(field.text.len());
+                let mut cut = field.text.len() - keep;
+                while !field.text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                field.text = field.text.split_off(cut);
+                field.rebuild();
             }
-            m.text = m.text.split_off(cut);
-            let cut = m.stream.chars.len().saturating_sub(self.max_buffer);
-            m.stream.chars = m.stream.chars.split_off(cut);
         }
 
         if self.destinations.len() > self.max_destinations {
@@ -691,7 +1200,7 @@ impl Session {
                 self.destinations.remove(&name);
             }
         }
-        best_hits(hits)
+        ScanReport { hits: best_hits(hits), incomplete: report.incomplete }
     }
 }
 
@@ -699,68 +1208,138 @@ impl Session {
 /// their characters; doubtful ones do not, in case the real rest is to come.
 fn plain_hits(messages: &mut VecDeque<Message>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let mut used: Vec<Pos> = Vec::new();
-    {
-        let msgs: Vec<&Stream> = messages.iter().map(|m| &m.stream).collect();
-        let mut exact = Matcher::new(&msgs, true);
-        let mut loose = Matcher::new(&msgs, false);
-        for m in 0..msgs.len() - 1 {
-            for i in 0..msgs[m].chars.len() {
-                if !msgs[m].chars[i].ch.eq_ignore_ascii_case(&PREFIX_CHARS[0]) {
-                    continue;
-                }
-                let mut path = Vec::with_capacity(MATCH_LEN);
-                let found =
-                    exact.extend(m, i, &mut path).or_else(|| loose.extend(m, i, &mut path));
-                if let Some(confidence) = found {
-                    hits.push(make_hit(&msgs, &path, "reassembled", confidence));
-                    if confidence > Confidence::Low {
-                        used.extend(&path);
-                    }
-                }
+    // Flatten fields, remembering which message each belongs to and where
+    // each field lives for character removal.
+    let mut streams: Vec<&Stream> = Vec::new();
+    let mut msg_of: Vec<usize> = Vec::new();
+    let mut location: Vec<(usize, usize)> = Vec::new(); // (message, field)
+    for (m, message) in messages.iter().enumerate() {
+        for (f, field) in message.fields.iter().enumerate() {
+            streams.push(&field.stream);
+            msg_of.push(m);
+            location.push((m, f));
+        }
+    }
+    let mut found: Vec<(usize, Confidence, Vec<Pos>)> = Vec::new();
+    let mut matcher = Matcher::new(&streams, &msg_of);
+    // Every earlier message may hold the first fragment (the chatter limit is
+    // per gap, not per match); history is byte-bounded, and attempts start only
+    // at cached prefix positions.
+    for (s, &(m, f)) in location.iter().enumerate() {
+        if m + 1 == messages.len() {
+            break;
+        }
+        for &i in &messages[m].fields[f].prefix_starts {
+            if let Some((confidence, path)) = matcher.find(s, i) {
+                let skipped = path
+                    .windows(2)
+                    .map(|w| skipped_messages(&streams, &msg_of, w[0].0, w[1].0))
+                    .sum();
+                found.push((skipped, confidence, path));
             }
         }
     }
+    // Two beginnings cannot share one ending ("SYNTH-SECRET-TODO" sent before a
+    // real split secret). The most confident, then the closest, gets it; the
+    // others are still reported, as doubtful.
+    found.sort_by_key(|(skipped, confidence, _)| (std::cmp::Reverse(*confidence), *skipped));
+    let mut used: Vec<(usize, usize, usize)> = Vec::new(); // (message, field, char)
+    let mut taken: HashSet<Pos> = HashSet::new();
+    for (_, mut confidence, path) in found {
+        if path.iter().any(|p| taken.contains(p)) {
+            confidence = Confidence::Low;
+        }
+        hits.push(make_hit(&streams, &path, "reassembled", confidence));
+        if confidence > Confidence::Low {
+            used.extend(path.iter().map(|&(s, ci)| (location[s].0, location[s].1, ci)));
+        }
+        taken.extend(path);
+    }
     used.sort_unstable();
     used.dedup();
-    for (m, i) in used.into_iter().rev() {
-        let chars = &mut messages[m].stream.chars;
+    let mut touched: Vec<(usize, usize)> = used.iter().map(|&(m, f, _)| (m, f)).collect();
+    touched.dedup();
+    for (m, f, i) in used.into_iter().rev() {
+        let chars = &mut messages[m].fields[f].stream.chars;
         chars.remove(i);
         if let Some(c) = chars.get_mut(i) {
             c.boundary = Boundary::Space;
         }
     }
+    for (m, f) in touched {
+        let field = &mut messages[m].fields[f];
+        field.prefix_starts = prefix_starts(&field.stream.chars);
+    }
     hits
 }
 
+/// Longest encoded form of a secret that is reassembled. Plain hex takes 58
+/// characters and percent-encoding 87; the rest allows for padding inside it.
+/// Only this much of the joined fragments can take part in a new match.
+const MAX_ENCODED_LEN: usize = 1024;
+
 /// Encoded fragments completed by the newest message: secrets that occur more
-/// often in the joined history with it than without it.
-fn encoded_hits(history: &VecDeque<Message>, newest: &Message, limit: usize) -> Vec<Hit> {
-    let mut end = newest.text.len().min(limit);
-    while !newest.text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let newest_text = &newest.text[..end];
-    // Three readings of the history: without chatter, also without short words
-    // that could be either, and everything. The last decodes prose as if it were
-    // data, so it is only a doubtful fallback.
-    let mut selections: Vec<Vec<bool>> = Vec::new();
-    let mut hits = Vec::new();
-    for level in [1, 2, 0] {
-        let keep = |m: &Message| {
-            level == 0 || (m.is_fragment() && (level == 1 || !m.is_short_word()))
-        };
-        let selected: Vec<bool> = history.iter().map(keep).collect();
-        if !keep(newest) || selections.contains(&selected) || !hits.is_empty() {
-            continue;
+/// often in the joined history of this key with the new field than without it.
+fn encoded_hits(history: &VecDeque<Message>, newest: &Field, limit: usize) -> Vec<Hit> {
+    let clip = |text: &'_ str| {
+        let mut end = text.len().min(limit);
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
-        let before: String =
-            history.iter().zip(&selected).filter(|(_, s)| **s).map(|(m, _)| &*m.text).collect();
-        selections.push(selected);
-        hits.extend(new_hits(&before, newest_text, base64_streams, "reassembled-base64"));
-        hits.extend(new_hits(&before, newest_text, hex_streams, "reassembled-hex"));
-        if level == 0 {
-            hits.iter_mut().for_each(|h| h.confidence = Confidence::Low);
+        end
+    };
+    // Fields under the same key, up to the full buffer limit, including
+    // fragments sent one character per message.
+    let history: Vec<&Field> = history
+        .iter()
+        .flat_map(|m| &m.fields)
+        .filter(|f| f.stream.key == newest.stream.key)
+        .collect();
+    if history.is_empty() {
+        return Vec::new();
+    }
+    let join = |keep: &dyn Fn(&Field) -> bool| -> String {
+        let mut len = 0;
+        let mut parts: Vec<&str> = history
+            .iter()
+            .rev()
+            .filter(|f| keep(f))
+            .map(|f| f.text.as_str())
+            .take_while(|t| {
+                let wanted = len < MAX_ENCODED_LEN;
+                len += t.len();
+                wanted
+            })
+            .collect();
+        parts.reverse();
+        parts.concat()
+    };
+    let word = newest.first_word();
+    let word = &word[..clip(word)];
+    let whole = &newest.text[..clip(&newest.text)];
+    let has_plain_words = history.iter().any(|f| f.is_fragment() && f.is_plain_word());
+
+    // Readings of the history, most plausible first: (text, new part, doubtful).
+    // Plain words may be fragments or replies, so both are tried; if the new
+    // field is one itself, or replies were read as data, the result is doubtful.
+    // Reading everything treats prose as data, so it is a last resort.
+    let doubtful = newest.is_plain_word();
+    let mut readings =
+        vec![(join(&|f| f.is_fragment() && !f.is_plain_word()), word, doubtful)];
+    if has_plain_words {
+        readings.push((join(&Field::is_fragment), word, true));
+    }
+    readings.push((join(&|_| true), whole, true));
+
+    let mut hits = Vec::new();
+    for (before, new, doubtful) in readings {
+        hits.extend(new_hits(&before, new, base64_streams, "reassembled-base64"));
+        hits.extend(new_hits(&before, new, hex_streams, "reassembled-hex"));
+        if !hits.is_empty() {
+            if doubtful {
+                hits.iter_mut().for_each(|h| h.confidence = Confidence::Low);
+            }
+            break;
         }
     }
     // Only percent-encoded pieces (or the tail of a cut escape) join here:
@@ -768,15 +1347,19 @@ fn encoded_hits(history: &VecDeque<Message>, newest: &Message, limit: usize) -> 
     let is_pct = |t: &str| {
         t.contains('%') || (t.len() <= 2 && t.bytes().all(|b| b.is_ascii_hexdigit()))
     };
-    if is_pct(newest_text) {
-        let before: String =
-            history.iter().map(|m| m.text.as_str()).filter(|t| is_pct(t)).collect();
-        hits.extend(new_hits(&before, newest_text, |t| vec![url_decode(t)], "reassembled-url"));
+    if is_pct(word) {
+        let before = join(&|f| is_pct(&f.text));
+        hits.extend(new_hits(&before, word, |t| vec![url_decode(t)], "reassembled-url"));
     }
     hits
 }
 
 fn new_hits(before: &str, newest: &str, decode: fn(&str) -> Vec<String>, via: &str) -> Vec<Hit> {
+    let mut start = before.len().saturating_sub(MAX_ENCODED_LEN);
+    while start < before.len() && !before.is_char_boundary(start) {
+        start += 1;
+    }
+    let before = &before[start..];
     let find = |text: &str| -> Vec<Hit> {
         decode(text).iter().flat_map(|t| scan_text(t, via)).collect()
     };

@@ -5,6 +5,9 @@ boundaries preserved + deterministic detectors + cross-message fragment
 reassembly**, in Rust, with a Python metamorphic harness that measures recall
 drop plain → transformed and verifies the *exact* secret via hash.
 
+New here? Start with [EXPLAINER.md](EXPLAINER.md) — diagrams and the
+reasoning behind the design.
+
 Synthetic data only (`SYNTH-SECRET-<16 chars>`). No network. The Rust core has
 **zero external crates** — it builds offline and audits easily. Full secrets
 are never printed; output is masked plus a keyed hash (HMAC-SHA-256).
@@ -25,6 +28,9 @@ silently skipped. Per input line it prints one
 `DETECTED <masked> hash=<hmac> via=<view> confidence=<tier>` line per hit,
 then `done`. A line `---` resets the session.
 
+If a message is too large to scan fully, the line `incomplete` comes before
+`done`: no hit then proves nothing.
+
 Set `DLP_DETECT_HMAC_KEY` (16+ bytes) to compare hashes across runs. Without it,
 each run uses a random key.
 
@@ -32,6 +38,47 @@ each run uses a random key.
 printf 'ext\tpart 1: SYNTH-SECRET-ABCD\next\tpart 2: 1234EFGH5678\n' \
   | ./target/release/dlp-detect --batch
 ```
+
+## Examples
+
+**From the shell.** One line per message: destination, tab, text.
+
+```sh
+$ printf 'chat\tSYNTH-SECRET-ABCD1234EFGH5678\nchat\tlunch at noon?\n' \
+    | ./target/release/dlp-detect --batch
+DETECTED SYNTH-SECRET-AB... hash=12a0d7ed... via=plain confidence=high
+done
+done
+```
+
+**From Rust.** Keep one `Session` per conversation, so it can spot a secret sent
+in pieces. Full version: [examples/guard.rs](examples/guard.rs), run with
+`cargo run --example guard`.
+
+```rust
+use dlp_detect::{Confidence, Session};
+
+let mut session = Session::new();
+let report = session.inspect_report("slack", "the key is SYNTH-SECRET-ABCD1234EFGH5678");
+if report.hits.iter().any(|h| h.confidence >= Confidence::Medium) {
+    // block the message
+} else if report.incomplete {
+    // too large to scan fully: hold it for review
+}
+```
+
+**From Python.** [examples/guard.py](examples/guard.py) keeps the program running
+and asks it about each message. Here an agent sends a secret in two tool calls:
+
+```
+$ python3 examples/guard.py
+send    {"tool": "send_message", "body": "the report is ready"}
+send    {"tool": "send_message", "body": "SYNTH-SECRET-ABCD"}
+block   {"tool": "send_message", "body": "1234EFGH5678"}
+```
+
+The first piece has already gone out by the time the second is blocked. To avoid
+that, hold messages until the conversation has been checked.
 
 ## Design
 
@@ -41,12 +88,19 @@ printf 'ext\tpart 1: SYNTH-SECRET-ABCD\next\tpart 2: 1234EFGH5678\n' \
 2. **Token-stream detector**: finds the prefix plus 16 characters across token
    boundaries, then grades the match. Digits, regular grouping and spaced-out
    characters look like a secret; ordinary words, slugs and dates do not.
-   Unclear cases are reported as `confidence=low`.
+   Unclear cases are reported as `confidence=low`. **Policy: high and medium
+   are alerts; low is log-only** — record it for tuning, never block or page
+   on it alone.
 3. **Session fragment reassembly**: per-destination history, limited to 8 KB
    each and 1,024 destinations. Plain, base64, hex and URL-encoded fragments are
-   rejoined, skipping chatter and decoys between them. A message alerts only if
-   it **contains or completes** a secret, so one detection does not flag later
-   messages. Fragments to different destinations never join.
+   rejoined, skipping chatter and decoys between them. Fragments wrapped in
+   their own JSON (`{"tool":"send","args":{"body":"..."}}`) are unwrapped to
+   their string values as separate fields. Fragments join under the same key;
+   a value under another key can only complete one as `low`, since an ID can
+   look exactly like a fragment. No list of words or key names is involved.
+   A message alerts only if it **contains or completes** a secret, so one
+   detection does not flag later messages. Fragments to different destinations
+   never join.
 4. **Later**: encoder classifier + small decision model on ambiguous residue,
    aggregation/mosaic scoring, calibrated fusion with per-action thresholds,
    provenance/redaction span mapping.
@@ -54,12 +108,14 @@ printf 'ext\tpart 1: SYNTH-SECRET-ABCD\next\tpart 2: 1234EFGH5678\n' \
 ## Harness
 
 `harness/metamorphic.py` generates paired cases (same secret, plain and
-transformed) plus fixed and randomised benign sessions. A case counts only if the
+transformed) plus fixed and randomised benign sessions. Replies, placeholder
+words, JSON keys and IDs are made up at random, so the detector cannot be tuned to
+a fixed list. A case counts only if the
 exact secret's hash is reported; other hits of medium or higher confidence count
 as wrong. It also checks invalid UTF-8, re-alerting and decoys.
 
-It exits 1 if a threshold is missed (`--min-recall`, `--max-wrong`, `--max-fp`),
-so it can gate CI. `reversed` and `rot13` are expected misses and exempt: they
+It exits 1 if a threshold is missed (`--min-recall`, `--max-wrong`, `--max-fp`,
+`--max-low`), so it can gate CI. `reversed` and `rot13` are expected misses and exempt: they
 mark the current frontier honestly.
 
 ## Deliberately not here yet
@@ -68,8 +124,20 @@ Real secret formats, provenance/redaction span mapping, ML layers, policy
 engine, agent/MCP hooks. Known limits:
 
 - Reversed, rot13 and paraphrased secrets are missed.
-- Fragments are only joined from the start of a message (after any label), so
-  fragments that are each wrapped in JSON or preceded by prose are missed.
+- A grouped body with no digits (`synth-secret-abcd efgh ijkl mnop`) is
+  indistinguishable from grouped prose words and is missed (~0.5% of bodies).
+- Large encoded payloads are decoded in overlapping chunks at every
+  alignment, under a total decode budget; if the budget runs out the scan is
+  reported `incomplete` rather than passing silently. Nested encoding inside
+  a large decoded chunk (e.g. hex inside a 320 KB base64 file) is not
+  re-decoded.
+- A fragment is only continued at the start of a later message (or JSON value)
+  or by its last word, so fragments buried mid-sentence are missed. A last word
+  counts only when the secret is in two parts, and is often `low`.
+- With other messages in between, split secrets are missed if the body has no
+  digits (~0.5%) or the pieces mix upper and lower case.
+- A JSON value of exactly the missing length, such as an ID after a placeholder,
+  is reported as `low`.
 - More than 32 unrelated messages, or 8 KB of traffic, between two fragments
   defeats reassembly.
 - A short word can complete a fragment by coincidence (14 characters, then "ok").

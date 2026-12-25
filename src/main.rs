@@ -74,7 +74,8 @@ fn batch() {
             let _ = writeln!(out, "reset");
         } else {
             let (dest, payload) = line.split_once('\t').unwrap_or(("default", line));
-            for hit in session.inspect(dest, payload) {
+            let report = session.inspect_report(dest, payload);
+            for hit in &report.hits {
                 let _ = writeln!(
                     out,
                     "DETECTED {} hash={} via={} confidence={}",
@@ -83,6 +84,10 @@ fn batch() {
                     hit.via,
                     hit.confidence.as_str()
                 );
+            }
+            if report.incomplete {
+                // Never silent: the decode budget ran out on this payload.
+                let _ = writeln!(out, "incomplete");
             }
         }
         let _ = writeln!(out, "done");

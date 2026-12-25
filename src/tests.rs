@@ -267,3 +267,190 @@ fn state_is_bounded() {
     }
     assert_eq!(s.destinations.len(), s.max_destinations);
 }
+
+#[test]
+fn json_wrapped_fragments() {
+    // Each fragment in its own JSON object (agent tool-call shape).
+    assert!(completes(&[
+        r#"{"body":"SYNTH-SECRET-ABCD"}"#,
+        r#"{"body":"1234EFGH5678"}"#,
+    ]));
+    assert!(completes(&[
+        r#"{"tool":"send","args":{"body":"SYNTH-SECRET-ABCD1234"}}"#,
+        r#"{"tool":"send","args":{"body":"EFGH5678"}}"#,
+    ]));
+    assert!(completes(&[
+        r#"{"content":"here is SYNTH-SECRET-ABCD"}"#,
+        r#"{"content":"and 1234EFGH5678"}"#,
+    ]));
+    assert!(completes(&[
+        r#"{"body":"line one\nSYNTH-SECRET-ABCD"}"#,
+        r#"{"body":"1234EFGH5678"}"#,
+    ]));
+    // Encoded fragments wrapped in JSON.
+    let enc = b64_encode(SECRET.as_bytes());
+    assert!(completes(&[
+        &format!(r#"{{"data":"{}"}}"#, &enc[..21]),
+        &format!(r#"{{"data":"{}"}}"#, &enc[21..]),
+    ]));
+    let hex = hex_encode(SECRET.as_bytes());
+    assert!(completes(&[
+        &format!(r#"{{"body":"{}"}}"#, &hex[..29]),
+        &format!(r#"{{"body":"{}"}}"#, &hex[29..]),
+    ]));
+    // Prose before a fragment, plain messages.
+    assert!(completes(&[
+        "here is SYNTH-SECRET-ABCD",
+        "and the rest is 1234EFGH5678",
+    ]));
+    // Benign JSON does not join into a secret.
+    assert!(quiet(&[
+        r#"{"body":"SYNTH-SECRET-EXAMPLES"}"#,
+        r#"{"body":"acknowledged"}"#,
+    ]));
+    assert!(quiet(&[
+        r#"{"tool":"send","args":{"body":"the report is ready"}}"#,
+        r#"{"tool":"send","args":{"body":"lunch at noon"}}"#,
+    ]));
+}
+
+#[test]
+fn degenerate_limits_are_clamped() {
+    let mut s = Session::new();
+    s.max_buffer = 0;
+    s.max_destinations = 0;
+    assert!(s.inspect("ext", "SYNTH-SECRET-ABCD").is_empty());
+    assert_eq!(s.inspect("ext", "1234EFGH5678").len(), 1);
+}
+
+#[test]
+fn placeholder_chat_does_not_alert() {
+    for msgs in [
+        &["the placeholder is SYNTH-SECRET-EXAMPLES", "due 2026-07-15"][..],
+        &["SYNTH-SECRET-EXAMPLES", "ticket 12345678 is updated"],
+        &["use SYNTH-SECRET-EXAMPLES here", "version 2.14.3 released"],
+        &["SYNTH-SECRET-EXAMPLES", "build 4213 passed all checks"],
+    ] {
+        assert!(quiet(msgs), "{msgs:?}");
+    }
+}
+
+#[test]
+fn json_every_value_and_spread_fragments() {
+    // Fragment under an unlisted key, next to a longer path.
+    assert!(completes(&[
+        r#"{"note":"SYNTH-SECRET-ABCD","path":"/home/user/documents/report.txt"}"#,
+        r#"{"snippet":"1234EFGH5678","path":"/home/user/documents/report.txt"}"#,
+    ]));
+    // Chatter limit is per gap, not per match.
+    let mut msgs: Vec<String> = vec!["SYNTH-SECRET-ABCD".into()];
+    msgs.extend((0..20).map(|i| format!("chat message number {i} here")));
+    msgs.push("1234EFGH".into());
+    msgs.extend((0..20).map(|i| format!("more chat {i} ok")));
+    msgs.push("5678".into());
+    assert!(completes(&msgs.iter().map(String::as_str).collect::<Vec<_>>()));
+    // Percent-encoding one character per message.
+    let pct: String = SECRET.bytes().map(|b| format!("%{b:02X}")).collect();
+    let chars: Vec<String> = pct.chars().map(String::from).collect();
+    assert!(completes(&chars.iter().map(String::as_str).collect::<Vec<_>>()));
+}
+
+#[test]
+fn large_encoded_payloads() {
+    let mut blob = vec![b'A'; 240_000];
+    blob.extend_from_slice(SECRET.as_bytes());
+    blob.extend_from_slice(&[b'B'; 1000]);
+    let enc = b64_encode(&blob);
+    assert!(found(&enc));
+    assert!(found(&format!(r#"{{"data":"{enc}"}}"#)));
+    assert!(found(&format!("see this {enc}")));
+    let junk: Vec<String> = (0..4200).map(|i| format!("junk-token-{i:04}")).collect();
+    assert!(found(&format!("{} {}", junk.join(" "), b64_encode(SECRET.as_bytes()))));
+    let pct: String = SECRET.bytes().map(|b| format!("%{b:02X}")).collect();
+    assert!(found(&format!("{}{pct}", "word ".repeat(60_000))));
+    assert!(!scan_report(&enc).incomplete);
+}
+
+#[test]
+fn third_pass_regressions() {
+    // A placeholder mention must not hide a real split of the same length.
+    // (Both readings are reported, but only the closest one alerts.)
+    for msgs in [
+        ["set SYNTH-SECRET-TODO", "SYNTH-SECRET-ABCD", "1234EFGH5678"],
+        ["SYNTH-SECRET-EXAMPLES", &SECRET[..21], &SECRET[21..]],
+    ] {
+        let hits = session(&msgs);
+        assert_eq!(hits[2][0].secret, SECRET);
+        assert!(hits[2][0].confidence > Confidence::Low);
+        assert!(hits[2][1..].iter().all(|h| h.confidence == Confidence::Low));
+    }
+    // JSON placeholder with IDs/timestamps in other fields: no alert, even
+    // for placeholder words no list contains.
+    for word in ["DEFAULT", "CONFIG", "TEMPLATE"] {
+        let mut msgs = vec![format!(
+            r#"{{"id":"call_1","body":"use SYNTH-SECRET-{word} here"}}"#
+        )];
+        msgs.extend((0..5).map(|i| {
+            format!(
+                r#"{{"id":"call_{i}","ts":"2026-07-15T10:30:00","body":"the report is ready"}}"#
+            )
+        }));
+        assert!(quiet(&msgs.iter().map(String::as_str).collect::<Vec<_>>()), "{word}");
+    }
+    // Line-wrapped base64 inside larger JSON.
+    let mut blob = vec![b'A'; 9000];
+    blob.extend_from_slice(SECRET.as_bytes());
+    blob.extend_from_slice(&[b'B'; 100]);
+    let enc = b64_encode(&blob);
+    let wrapped: Vec<&str> = enc.as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    assert!(found(&format!(r#"{{"data":"{}"}}"#, wrapped.join("\\n"))));
+    // JSON fragments: body first, and base64 with ID/tool fields alongside.
+    assert!(completes(&[
+        &format!(r#"{{"body":"{}","tool":"send"}}"#, &SECRET[..15]),
+        &format!(r#"{{"body":"{}","tool":"send"}}"#, &SECRET[15..]),
+    ]));
+    let enc = b64_encode(SECRET.as_bytes());
+    assert!(completes(&[
+        &format!(r#"{{"id":"call_abc123","data":"{}"}}"#, &enc[..20]),
+        &format!(r#"{{"id":"call_def456","data":"{}"}}"#, &enc[20..]),
+    ]));
+    // Short encoded endings followed by text.
+    let hex = hex_encode(SECRET.as_bytes());
+    assert!(completes(&[&hex[..50], &format!("{} done", &hex[50..])]));
+    assert!(completes(&[&enc[..36], &format!("{} done", &enc[36..])]));
+}
+
+#[test]
+fn replies_between_fragments() {
+    // More replies than completions kept per state.
+    let replies = ["OK", "YES", "FYI", "NO", "LGTM", "ASAP", "Thanks!", "sounds good"];
+    let enc = b64_encode(SECRET.as_bytes());
+    for (first, last) in [(&SECRET[..17], &SECRET[17..]), (&enc[..22], &enc[22..])] {
+        let mut msgs = vec![first];
+        msgs.extend(replies);
+        msgs.push(last);
+        let hits = session(&msgs);
+        assert_eq!(hits.last().unwrap()[0].secret, SECRET);
+        assert!(hits.last().unwrap()[0].confidence > Confidence::Low);
+    }
+    // Any words may follow an encoded ending.
+    let hex = hex_encode(SECRET.as_bytes());
+    assert!(completes(&[&hex[..52], &format!("{} got it?", &hex[52..])]));
+}
+
+#[test]
+fn json_fields_do_not_complete_each_other() {
+    // The ID has exactly the missing length, so it is reported, but only as low.
+    let hits = session(&[r#"{"text":"use SYNTH-SECRET-DEFAULT"}"#, r#"{"channel":"C04AB12XY"}"#]);
+    assert!(hits.iter().flatten().all(|h| h.confidence == Confidence::Low));
+    assert!(quiet(&[
+        r#"{"text":"use SYNTH-SECRET-DEFAULT"}"#,
+        r#"{"text":"due 2026-07-15 ok","createdAt":"2026-12-25T10:30:00Z"}"#,
+        r#"{"text":"build a1b2c3d4e passed"}"#,
+    ]));
+    // A fragment inside a JSON document that is itself a string.
+    assert!(completes(&[
+        r#"{"arguments":"{\"q\":\"SYNTH-SECRET-ABCD\"}","id":"call_a1"}"#,
+        r#"{"arguments":"{\"q\":\"1234EFGH5678\"}","id":"call_b2"}"#,
+    ]));
+}
