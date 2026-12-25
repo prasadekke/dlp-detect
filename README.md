@@ -118,6 +118,9 @@ Claude Code 2.1.295 or later.
 | Call that cannot be read | Blocked |
 | Background process not available | The call is checked on its own, and you are warned that split secrets are not detected |
 
+When nobody is there to answer (`claude -p`), a call that you would be asked about does not
+run. Tested with Claude Code 2.1.358, also with `bypassPermissions`.
+
 **If a harmless call is blocked** after a piece of a secret went out, run
 `fragment-dlp reset` in a terminal. It forgets the pieces seen so far, in all sessions.
 
