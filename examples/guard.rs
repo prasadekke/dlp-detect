@@ -2,7 +2,7 @@
 //!
 //!     cargo run --example guard
 
-use dlp_detect::{Confidence, Session};
+use fragment_dlp::{Confidence, Session};
 
 fn main() {
     // One session per conversation. It remembers earlier messages, so it can

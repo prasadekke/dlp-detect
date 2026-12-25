@@ -32,11 +32,11 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BIN = ROOT / "target" / "release" / "dlp-detect"
+DEFAULT_BIN = ROOT / "target" / "release" / "fragment-dlp"
 
 
 KEY = entropy.token_hex(16)
-ENV = {**os.environ, "DLP_DETECT_HMAC_KEY": KEY}
+ENV = {**os.environ, "FRAGMENT_DLP_HMAC_KEY": KEY}
 
 
 def fingerprint(secret: str) -> str:

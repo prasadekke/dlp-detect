@@ -1,5 +1,5 @@
 [package]
-name = "dlp-detect"
+name = "fragment-dlp"
 version = "0.1.0"
 edition = "2021"
 description = "Detects secrets leaking from AI agents, even when encoded or split across messages. Finds AWS keys and GitHub tokens."

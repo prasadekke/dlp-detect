@@ -1,8 +1,8 @@
-# dlp-detect, explained
+# fragment-dlp, explained
 
 ## The one-sentence version
 
-`dlp-detect` is keyword matching for AI payloads, hardened so that an agent
+`fragment-dlp` is keyword matching for AI payloads, hardened so that an agent
 cannot evade a known-pattern detector by **encoding** the secret or
 **splitting** it across messages and tool calls — without alerting on normal
 chat and JSON traffic.
@@ -29,7 +29,7 @@ flowchart LR
     B --> D
     C --> D
     D --> E["secret leaves"]
-    A --> F["dlp-detect<br/>session state per destination"]
+    A --> F["fragment-dlp<br/>session state per destination"]
     B --> F
     C --> F
     F --> G["DETECTED<br/>reassembled, medium confidence"]

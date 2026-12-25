@@ -1,8 +1,8 @@
 //! CLI front-end for the detection core.
 //!
 //! Modes:
-//!   dlp-detect            demo: run the built-in cases and print results
-//!   dlp-detect --batch    read `destination<TAB>payload` lines on stdin
+//!   fragment-dlp            demo: run the built-in cases and print results
+//!   fragment-dlp --batch    read `destination<TAB>payload` lines on stdin
 //!                         (bytes; invalid UTF-8 is decoded lossily, never
 //!                         silently skipped). For each input line, print one
 //!                         `DETECTED <masked> type=<kind> hash=<hmac>
@@ -14,10 +14,10 @@
 //!                         secret.
 //!
 //! Full secrets are never printed. `hash` is a truncated HMAC-SHA-256 keyed by
-//! the DLP_DETECT_HMAC_KEY environment variable, so a key holder can verify the
+//! the FRAGMENT_DLP_HMAC_KEY environment variable, so a key holder can verify the
 //! exact secret was found. Without that variable a random per-process key is used.
 
-use dlp_detect::Session;
+use fragment_dlp::Session;
 use std::io::{BufRead, Read, Write};
 
 fn main() {
@@ -32,10 +32,10 @@ fn main() {
 /// Key for output fingerprints. Never falls back to a guessable key.
 fn hmac_key() -> Vec<u8> {
     const MIN_KEY_LEN: usize = 16;
-    if let Some(key) = std::env::var_os("DLP_DETECT_HMAC_KEY") {
+    if let Some(key) = std::env::var_os("FRAGMENT_DLP_HMAC_KEY") {
         let key = key.into_encoded_bytes();
         if key.len() < MIN_KEY_LEN {
-            eprintln!("DLP_DETECT_HMAC_KEY must be at least {MIN_KEY_LEN} bytes");
+            eprintln!("FRAGMENT_DLP_HMAC_KEY must be at least {MIN_KEY_LEN} bytes");
             std::process::exit(2);
         }
         return key;
@@ -43,7 +43,7 @@ fn hmac_key() -> Vec<u8> {
     let mut key = vec![0u8; 32];
     let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut key));
     if let Err(e) = read {
-        eprintln!("no random key available ({e}); set DLP_DETECT_HMAC_KEY");
+        eprintln!("no random key available ({e}); set FRAGMENT_DLP_HMAC_KEY");
         std::process::exit(2);
     }
     key

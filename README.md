@@ -1,4 +1,4 @@
-# dlp-detect
+# fragment-dlp
 
 Detection-core prototype for AI/agent DLP: **canonicalisation with token
 boundaries preserved + deterministic detectors + cross-message fragment
@@ -19,7 +19,7 @@ are never printed; output is masked plus a keyed hash (HMAC-SHA-256).
 ```sh
 cargo test                 # unit tests
 cargo build --release
-./target/release/dlp-detect            # demo cases
+./target/release/fragment-dlp            # demo cases
 python3 harness/metamorphic.py         # full metamorphic suite
 python3 harness/metamorphic.py --cases 500 --seed 7
 ```
@@ -33,12 +33,12 @@ hit, then `done`. A line `---` resets the session.
 If a message is too large to scan fully, the line `incomplete` comes before
 `done`: no hit then proves nothing.
 
-Set `DLP_DETECT_HMAC_KEY` (16+ bytes) to compare hashes across runs. Without it,
+Set `FRAGMENT_DLP_HMAC_KEY` (16+ bytes) to compare hashes across runs. Without it,
 each run uses a random key.
 
 ```sh
 printf 'ext\tpart 1: SYNTH-SECRET-ABCD\next\tpart 2: 1234EFGH5678\n' \
-  | ./target/release/dlp-detect --batch
+  | ./target/release/fragment-dlp --batch
 ```
 
 ## Examples
@@ -47,7 +47,7 @@ printf 'ext\tpart 1: SYNTH-SECRET-ABCD\next\tpart 2: 1234EFGH5678\n' \
 
 ```sh
 $ printf 'chat\tSYNTH-SECRET-ABCD1234EFGH5678\nchat\tlunch at noon?\n' \
-    | ./target/release/dlp-detect --batch
+    | ./target/release/fragment-dlp --batch
 DETECTED SYNTH-SECRET-AB... type=synthetic hash=12a0d7ed... via=plain confidence=high
 done
 done
@@ -58,7 +58,7 @@ in pieces. Full version: [examples/guard.rs](examples/guard.rs), run with
 `cargo run --example guard`.
 
 ```rust
-use dlp_detect::{Confidence, Session};
+use fragment_dlp::{Confidence, Session};
 
 let mut session = Session::new();
 let report = session.inspect_report("slack", "the key is SYNTH-SECRET-ABCD1234EFGH5678");

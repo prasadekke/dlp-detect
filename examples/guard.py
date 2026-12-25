@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check messages from Python by talking to the dlp-detect program.
+"""Check messages from Python by talking to the fragment-dlp program.
 
     cargo build --release
     python3 examples/guard.py
@@ -9,7 +9,7 @@ import json
 import subprocess
 from pathlib import Path
 
-BINARY = Path(__file__).resolve().parent.parent / "target" / "release" / "dlp-detect"
+BINARY = Path(__file__).resolve().parent.parent / "target" / "release" / "fragment-dlp"
 
 
 class Guard:
@@ -30,7 +30,7 @@ class Guard:
         while True:
             reply = self.proc.stdout.readline()
             if not reply:
-                raise RuntimeError("dlp-detect stopped; do not send unchecked messages")
+                raise RuntimeError("fragment-dlp stopped; do not send unchecked messages")
             reply = reply.strip()
             if reply == "done":
                 return verdict
