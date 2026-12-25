@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|PowerShell|WebFetch|WebSearch|Write|Edit|NotebookEdit|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/fragment-dlp",
+            "args": ["hook"],
+            "timeout": 5,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/fragment-dlp",
+            "args": ["hook"],
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

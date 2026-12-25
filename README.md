@@ -96,6 +96,37 @@ of a secret, that reply stays blocked while the first piece is in the history.
 The first piece has already gone out by the time the second is blocked. To avoid
 that, hold messages until the conversation has been checked.
 
+## Claude Code hook
+
+Checks every tool call that can send data out, before it runs. Needs macOS or Linux, and
+Claude Code 2.1.295 or later.
+
+1. Run `cargo build --release` and copy `target/release/fragment-dlp` to a fixed place.
+2. Add [examples/claude-settings.json](examples/claude-settings.json) to
+   `~/.claude/settings.json`, with the path to your copy. Keep `"onFailure": "block"`:
+   without it, Claude Code runs the call if the hook fails.
+
+| Case | What happens |
+|---|---|
+| High or medium hit | Blocked. Claude is told the type of secret, never the value |
+| Low hit | Allowed and logged |
+| Too large to check fully | You are asked |
+| `Write`, `Edit` | Never blocked, as they stay on your machine. Hits are logged |
+| Call that cannot be read | Blocked |
+| Background process not available | The call is checked on its own, and you are warned that split secrets are not detected |
+
+**If a harmless call is blocked** after a piece of a secret went out, run
+`fragment-dlp reset` in a terminal. It forgets the pieces seen so far, in all sessions.
+
+**What is stored.** Pieces are kept only in the memory of a small background process, one
+history per session (subagents share it), until the session ends or is idle for two hours.
+`~/.fragment-dlp/log` has the time, tool, type of secret and a keyed hash, never any text.
+
+**What it does not stop.** It is meant for secrets sent by accident or through a prompt
+injection. A program running as you can stop the background process or read its memory. A
+secret written to a file and sent with `curl -d @file` is not seen, and see the limits of
+`guard_tool` above.
+
 ## AWS and GitHub credentials
 
 | `type` | Format | Confidence |

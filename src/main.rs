@@ -19,16 +19,45 @@
 //!   fragment-dlp --batch --tools
 //!                         the same as --guard, for tool calls. A line is
 //!                         `session<TAB>tool<TAB>JSON input`.
+//!   fragment-dlp hook       check one Claude Code hook event on stdin
+//!   fragment-dlp reset      forget the pieces the hook has seen
+//!   fragment-dlp daemon     background process of the hook, started by it
 //!
 //! Full secrets are never printed. `hash` is a truncated HMAC-SHA-256 keyed by
 //! the FRAGMENT_DLP_HMAC_KEY environment variable, so a key holder can verify the
 //! exact secret was found. Without that variable a random per-process key is used.
+
+#[cfg(unix)]
+mod hook;
 
 use fragment_dlp::Session;
 use std::io::{BufRead, Read, Write};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    match args.get(1).map(String::as_str) {
+        Some("hook") => {
+            let mut event = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut event) {
+                eprintln!("read error: {e}");
+                std::process::exit(2); // blocks the call
+            }
+            if let Some(answer) = hook::run(&String::from_utf8_lossy(&event), hmac_key) {
+                println!("{answer}");
+            }
+            return;
+        }
+        Some(command @ ("daemon" | "reset")) => {
+            let result = if command == "daemon" { hook::daemon(hmac_key()) } else { hook::reset() };
+            if let Err(e) = result {
+                eprintln!("{command}: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
     if args.iter().any(|a| a == "--batch") {
         let has = |flag: &str| args.iter().any(|a| a == flag);
         batch(has("--guard"), has("--tools"));
