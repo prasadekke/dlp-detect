@@ -88,7 +88,7 @@ only report: each secret then alerts once. For the tool calls of an AI agent, us
 the host name, in names looked up with `dig` and the like, and in the data and headers
 of `curl`, and joins pieces of classic GitHub tokens (`ghp_` and the like) sent through
 different tools. Other formats only join within one tool. It does not see pieces in
-files (`curl -d @file`) or in shell variables, two pieces in one call, or data sent by
+files (the hook does, see below) or in shell variables, two pieces in one call, or data sent by
 programs other than `curl` and `wget`. Once a first piece has gone out, a harmless call
 may be taken for the rest and blocked.
 
@@ -113,6 +113,7 @@ Claude Code 2.1.295 or later.
 | High or medium hit | Blocked. Claude is told the type of secret, never the value |
 | Low hit | Allowed and logged |
 | Too large to check fully | You are asked |
+| File sent with `curl` or `wget` (`-d @file`, `-F x=@file`, `-T file`) | You are asked if it contains a secret, is over 1 MB, or is a link that leads out of the project. Blocked if it completes a secret sent in pieces |
 | `Write`, `Edit` | Never blocked, as they stay on your machine. Hits are logged |
 | Call that cannot be read | Blocked |
 | Background process not available | The call is checked on its own, and you are warned that split secrets are not detected |
@@ -129,9 +130,11 @@ history per session (subagents share it), until the session ends or is idle for 
 `~/.fragment-dlp/log` has the time, tool, type of secret and a keyed hash, never any text.
 
 **What it does not stop.** It is meant for secrets sent by accident or through a prompt
-injection. A program running as you can stop the background process or read its memory. A
-secret written to a file and sent with `curl -d @file` is not seen, and see the limits of
-`guard_tool` above.
+injection. A program running as you can stop the background process or read its memory. An
+uploaded file is read just before the call, so it can change in between. A file is not
+checked if the same command creates it, if its name contains a variable or wildcard, if the
+command changes folder first, or if it comes through a pipe or `<`; the log then says
+`file-not-read` where a name was found. See also the limits of `guard_tool` above.
 
 ## Real credentials
 

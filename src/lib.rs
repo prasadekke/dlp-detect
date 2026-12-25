@@ -328,6 +328,11 @@ fn json_string_values(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The files that a shell command sends with `curl` or `wget`, as written there.
+pub fn uploaded_files(command: &str) -> Vec<String> {
+    args::files(command)
+}
+
 /// The fields a message contributes to reassembly, as `(key, text)`. Every JSON
 /// string value is a field of its own, including values inside a JSON document
 /// that is itself a string (tool-call `arguments`). A plain message is one
@@ -1264,16 +1269,16 @@ impl Message {
     }
 
     /// A tool call: its fields, and the parts of URLs and commands that are sent.
-    fn tool_call(tool: &str, input: &str) -> Self {
+    fn tool_call(tool: &str, input: &str, files: &[&str]) -> Self {
         let mut message = Message { tool: true, ..Message::new(input) };
         let key = format!("{tool} argument");
-        for (name, text) in raw_fields(input) {
-            let command = name.as_deref() == Some("command");
-            for part in args::outgoing(&text, command) {
-                let mut field = Field::new(Some(key.clone()), strip_label(&part).to_string());
-                field.extracted = true;
-                message.fields.push(field);
-            }
+        let arguments = raw_fields(input).into_iter().flat_map(|(name, text)| {
+            args::outgoing(&text, name.as_deref() == Some("command"))
+        });
+        for part in arguments.chain(files.iter().flat_map(|f| args::file_values(f))) {
+            let mut field = Field::new(Some(key.clone()), strip_label(&part).to_string());
+            field.extracted = true;
+            message.fields.push(field);
         }
         message
     }
@@ -1344,7 +1349,13 @@ impl Session {
     /// tool. Also finds pieces in the middle of URLs and `curl` commands, and joins
     /// pieces of classic GitHub tokens sent through different tools.
     pub fn guard_tool(&mut self, session: &str, tool: &str, input: &str) -> ScanReport {
-        self.record(session, input, Message::tool_call(tool, input), ScanReport::is_quiet)
+        self.guard_upload(session, tool, input, &[])
+    }
+
+    /// Like `guard_tool`, for a call that also sends these file contents. Reports pieces
+    /// in them, but not a whole secret: use `scan_report` for that.
+    pub fn guard_upload(&mut self, session: &str, tool: &str, input: &str, files: &[&str]) -> ScanReport {
+        self.record(session, input, Message::tool_call(tool, input, files), ScanReport::is_quiet)
     }
 
     /// Inspect a message, and keep it in the history if `sent` says so.

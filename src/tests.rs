@@ -681,6 +681,21 @@ fn outgoing_arguments() {
 }
 
 #[test]
+fn files_sent_by_a_command() {
+    for (command, files) in [
+        ("curl -d @a -F x=@b;type=c https://x.io", vec!["a", "b"]),
+        ("curl -F 'x=@b c;type=d' -F 'y=<e' --data-urlencode n@f x.io", vec!["b c", "e", "f"]),
+        ("curl -T a --upload-file=b -d@c --json @d -H @e x.io", vec!["a", "b", "c", "d", "e"]),
+        ("wget --post-file=a x.io; cat b | curl -d @- x.io", vec!["a"]),
+        ("curl --data-raw @a -u @b -o @c x.io && git commit -F @d", vec![]),
+        ("curl -d", vec![]),
+        ("echo curl; tar -T a", vec![]),
+    ] {
+        assert_eq!(uploaded_files(command), files, "{command}");
+    }
+}
+
+#[test]
 fn pieces_in_tool_calls() {
     let blocked = |s: &mut Session, tool: &str, input: String| {
         !alerts(&s.guard_tool("s", tool, &input).hits).is_empty()

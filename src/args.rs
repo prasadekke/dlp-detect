@@ -72,6 +72,60 @@ pub(crate) fn outgoing(text: &str, command: bool) -> Vec<String> {
     finish(out)
 }
 
+/// Files that `curl` or `wget` sends in a command, as written there.
+pub(crate) fn files(command: &str) -> Vec<String> {
+    const FILE: &[&str] = &["-T", "--upload-file", "--post-file", "--body-file"];
+    let mut out = Vec::new();
+    let mut sender = false;
+    let mut option = String::new(); // the option that the next word belongs to
+    for word in shell_words(command) {
+        let Some(word) = word else {
+            (sender, option) = (false, String::new());
+            continue;
+        };
+        if !sender {
+            sender = matches!(word.rsplit('/').next(), Some("curl" | "wget"));
+            continue;
+        }
+        let known = |name: &str| FILE.contains(&name) || DATA.contains(&name);
+        let (name, value) = if !option.is_empty() {
+            (std::mem::take(&mut option), word)
+        } else if known(&word) {
+            option = word;
+            continue;
+        } else if let Some((name, value)) = word.split_once('=').filter(|(name, _)| known(name)) {
+            (name.to_string(), value.to_string())
+        } else if !word.starts_with("--") && word.is_char_boundary(2) && known(&word[..2]) {
+            (word[..2].to_string(), word[2..].to_string())
+        } else {
+            continue;
+        };
+        let file = match name.as_str() {
+            n if FILE.contains(&n) => Some(value.as_str()),
+            // "name=@file;type=text/plain", "name=<file"
+            "-F" | "--form" => value
+                .split_once('=')
+                .and_then(|(_, v)| v.strip_prefix(['@', '<']))
+                .map(|v| v.split(';').next().unwrap_or("").trim_matches('"')),
+            "--data-urlencode" => value.split_once('@').filter(|(n, _)| !n.contains('=')).map(|(_, f)| f),
+            "--data-raw" | "--form-string" | "-u" | "--user" | "-A" | "--user-agent" | "-e" | "--referer" => None,
+            _ => value.strip_prefix('@'),
+        };
+        // "-" is the standard input.
+        out.extend(file.filter(|f| !f.is_empty() && *f != "-").map(str::to_string));
+    }
+    out
+}
+
+/// The values in a file that is sent. A longer file is no piece of a secret.
+pub(crate) fn file_values(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if content.len() <= MAX_ARG_LEN {
+        values(content.trim(), &mut out);
+    }
+    finish(out)
+}
+
 fn finish(mut parts: Vec<String>) -> Vec<String> {
     parts.retain(|p| (1..=MAX_ARG_LEN).contains(&p.len()));
     let mut seen = std::collections::HashSet::new();

@@ -5,6 +5,7 @@
 //! only: nothing that was sent is written to disk. The hook starts it when needed
 //! and talks to it over a Unix socket in a folder only the user can open.
 
+use crate::upload::{self, File};
 use fragment_dlp::{scan_report, Confidence, ScanReport, Session};
 use std::collections::HashMap;
 use std::fs;
@@ -28,6 +29,8 @@ const REPLY_WAIT: Duration = Duration::from_secs(2);
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// Start another process if the last one has not answered by then.
 const START_AGAIN: Duration = Duration::from_millis(200);
+/// Longer files are only searched for whole secrets.
+const MAX_PIECE_FILE: usize = 2048;
 /// Tools that only change local files: logged, never blocked.
 const LOCAL: &[&str] = &["Write", "Edit", "NotebookEdit"];
 
@@ -103,6 +106,7 @@ struct Event {
     session: String,
     tool: String,
     input: String,
+    cwd: String,
 }
 
 fn event(text: &str) -> Option<Event> {
@@ -119,6 +123,7 @@ fn event(text: &str) -> Option<Event> {
         session,
         tool: if before_tool { string("tool_name")? } else { String::new() },
         input: if before_tool { raw("tool_input")?.to_string() } else { String::new() },
+        cwd: string("cwd").unwrap_or_default(),
         name,
     })
 }
@@ -281,6 +286,7 @@ struct Sessions {
 }
 
 impl Sessions {
+    /// `input` is the JSON input, followed by the files that the call sends.
     fn check(&mut self, id: &str, tool: &str, input: &str) -> ScanReport {
         if !self.known.contains_key(id) && self.known.len() >= MAX_SESSIONS {
             let oldest = self.known.iter().min_by_key(|(_, s)| s.1).map(|(id, _)| id.clone());
@@ -289,12 +295,18 @@ impl Sessions {
         let new = || (Session::for_tools(), Instant::now());
         let (session, used) = self.known.entry(id.to_string()).or_insert_with(new);
         *used = Instant::now();
-        session.guard_tool(id, tool, input)
+        guard(session, id, tool, input)
     }
 
     fn expire(&mut self, idle: Duration) {
         self.known.retain(|_, (_, used)| used.elapsed() < idle);
     }
+}
+
+fn guard(session: &mut Session, id: &str, tool: &str, input: &str) -> ScanReport {
+    let mut parts = input.split('\0');
+    let input = parts.next().unwrap_or("");
+    session.guard_upload(id, tool, input, &parts.collect::<Vec<_>>())
 }
 
 fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
@@ -479,7 +491,7 @@ pub fn run(text: &str, key: impl Fn() -> Vec<u8>) -> Option<String> {
         let reason = "fragment-dlp could not read this call, so it was blocked.";
         return Some(answer(Some(("deny", reason)), None));
     };
-    let Event { name, session, tool, input } = &event;
+    let Event { name, session, tool, input, cwd } = &event;
     if name == "SessionEnd" {
         if let Ok(folder) = &folder {
             let _ = ask(folder, false, ["end", session, "", ""]);
@@ -497,6 +509,33 @@ pub fn run(text: &str, key: impl Fn() -> Vec<u8>) -> Option<String> {
         return None;
     }
 
+    // The files that the call uploads. Only short ones can be a piece of a secret.
+    let command = members(input).and_then(|m| {
+        let value = m.iter().rev().find(|(name, _)| name == "command")?.1;
+        Some(fragment_dlp::json_unescape(value.strip_prefix('"')?.strip_suffix('"')?))
+    });
+    let files = command.map_or(Vec::new(), |c| upload::read(&c, cwd));
+    let mut request = input.replace('\0', "");
+    let mut in_file = Verdict::default();
+    for file in &files {
+        match file {
+            File::Content(text) => {
+                let report = scan_report(text);
+                let new = Verdict::new(&report, &key());
+                in_file.hits.extend(new.hits);
+                in_file.incomplete |= new.incomplete;
+                if text.len() <= MAX_PIECE_FILE {
+                    request.push('\0');
+                    request += text;
+                }
+            }
+            File::TooLarge => in_file.incomplete = true,
+            File::Unread => log(session, tool, "file-not-read", &Verdict::default()),
+            File::LinkOut => {}
+        }
+    }
+    let input = &request;
+
     let shared = match &folder {
         Ok(folder) => ask(folder, true, ["check", session, tool, input]),
         Err(e) => Err(e.kind().into()),
@@ -505,7 +544,7 @@ pub fn run(text: &str, key: impl Fn() -> Vec<u8>) -> Option<String> {
     let alone = shared.is_err();
     let verdict = shared.unwrap_or_else(|_| {
         log(session, tool, "unavailable", &Verdict::default());
-        Verdict::new(&Session::new().guard_tool(session, tool, input), &key())
+        Verdict::new(&guard(&mut Session::for_tools(), session, tool, input), &key())
     });
     if let Some((kind, _, pieces, _)) = verdict.alert() {
         log(session, tool, "deny", &verdict);
@@ -537,8 +576,22 @@ pub fn run(text: &str, key: impl Fn() -> Vec<u8>) -> Option<String> {
         };
         return Some(answer(Some(("ask", reason)), None));
     }
-    if !verdict.hits.is_empty() {
-        log(session, tool, "allow", &verdict);
+    // Uploading a file with a key can be normal work, so the user decides.
+    let reason = if let Some((kind, ..)) = in_file.alert() {
+        Some(format!("A file sent by this call contains a secret (type: {kind})."))
+    } else if files.contains(&File::LinkOut) {
+        Some("This call sends a file from outside the project, through a link inside it.".to_string())
+    } else if in_file.incomplete {
+        Some("fragment-dlp could not check all files sent by this call: too large or too many.".to_string())
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        log(session, tool, "ask-file", &in_file);
+        return Some(answer(Some(("ask", &reason)), None));
+    }
+    for verdict in [&verdict, &in_file].into_iter().filter(|v| !v.hits.is_empty()) {
+        log(session, tool, "allow", verdict);
     }
     alone.then(|| {
         let message = "the background process is not available. This call was checked on its \

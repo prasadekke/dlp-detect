@@ -29,6 +29,8 @@
 
 #[cfg(unix)]
 mod hook;
+#[cfg(unix)]
+mod upload;
 
 use fragment_dlp::Session;
 use std::io::{BufRead, Read, Write};
