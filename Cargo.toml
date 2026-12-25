@@ -2,7 +2,7 @@
 name = "dlp-detect"
 version = "0.1.0"
 edition = "2021"
-description = "DLP detection core prototype: canonicalisation + cross-message fragment reassembly (synthetic data only)"
+description = "Detects secrets leaking from AI agents, even when encoded or split across messages. Finds AWS keys and GitHub tokens."
 license = "MIT"
 
 # Deliberately no external crates: the core builds offline and audits easily.
