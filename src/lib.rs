@@ -18,7 +18,7 @@
 //! Synthetic data only. No network, no external crates.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
+use std::ops::Range;
 
 mod hmac;
 pub use hmac::hmac_sha256;
@@ -439,13 +439,24 @@ impl Stream {
 /// Position of a matched character: (stream index, character index).
 type Pos = (usize, usize);
 
-/// One way to complete a match: a run of characters in one stream, then the
-/// rest in later messages. Shared, so alternatives cost nothing to extend.
-struct Completion {
+/// One way to go on after a run of characters: continue at `start` of `stream`,
+/// then take entry `rank` of the steps that follow from there.
+#[derive(Clone, Copy)]
+struct Step {
+    /// Total cost from here to the end of the match.
+    cost: u32,
     stream: usize,
     start: usize,
-    len: usize,
-    next: Option<Rc<Completion>>,
+    rank: usize,
+}
+
+/// What can follow a run of characters.
+#[derive(Clone)]
+enum Rest {
+    /// Nothing: the match is complete, at this cost.
+    End(u32),
+    /// These entries of `Matcher::steps`, cheapest first.
+    Steps(Range<usize>),
 }
 
 /// Completions kept per state, most plausible first. Because costs add up along
@@ -458,8 +469,34 @@ const COST_LAST_WORD: u32 = 10;
 const COST_WORD: u32 = 5;
 const COST_PIECE: u32 = 1;
 
-/// Completions with their total cost, cheapest first. Shared between states.
-type Ranked = Rc<Vec<(u32, Rc<Completion>)>>;
+/// What `jump` needs to know about a stream, worked out once per search.
+struct Target {
+    message: usize,
+    /// Equal for streams with the same key.
+    key: usize,
+    len: usize,
+    /// Where a continuation may start, and whether it could be part of a body.
+    starts: [Option<(usize, bool)>; 2],
+    single_word: bool,
+    skippable: bool,
+}
+
+impl Target {
+    fn new(stream: &Stream, message: usize, key: usize) -> Target {
+        let mut starts = [None; 2];
+        for (slot, start) in starts.iter_mut().zip(stream.continuation_starts()) {
+            *slot = Some((start, stream.joinable(start)));
+        }
+        Target {
+            message,
+            key,
+            len: stream.chars.len(),
+            starts,
+            single_word: stream.is_single_word(),
+            skippable: stream.skippable(),
+        }
+    }
+}
 
 /// Finds secrets that continue across messages. Which completions exist from
 /// (stream, start, characters matched) does not depend on the text matched
@@ -469,26 +506,39 @@ struct Matcher<'a> {
     streams: &'a [&'a Stream],
     /// Message index of each stream; a match must end in the newest message.
     msg_of: &'a [usize],
-    completions: HashMap<(usize, usize, usize), Ranked>,
-    jumps: HashMap<(usize, usize), Ranked>,
+    targets: Vec<Target>,
+    steps: Vec<Step>,
+    /// Memo of `jump`, by stream and characters matched. Rows are allocated on
+    /// first use, as most streams are never reached.
+    jumps: Vec<Vec<Option<Range<usize>>>>,
 }
 
 impl Matcher<'_> {
     fn new<'a>(streams: &'a [&'a Stream], msg_of: &'a [usize]) -> Matcher<'a> {
-        Matcher { streams, msg_of, completions: HashMap::new(), jumps: HashMap::new() }
+        let mut keys: HashMap<&Option<String>, usize> = HashMap::new();
+        let targets = streams.iter().zip(msg_of).map(|(stream, &message)| {
+            let next = keys.len();
+            Target::new(stream, message, *keys.entry(&stream.key).or_insert(next))
+        });
+        Matcher {
+            streams,
+            msg_of,
+            targets: targets.collect(),
+            steps: Vec::new(),
+            jumps: vec![Vec::new(); streams.len()],
+        }
     }
 
     /// The best full match starting at character `i` of stream `s`. Matches
     /// that end with their last token are preferred to ones that stop inside it.
     fn find(&mut self, s: usize, i: usize) -> Option<(Confidence, Vec<Pos>)> {
         let mut best: Option<(bool, Confidence, Vec<Pos>)> = None;
-        for (_, completion) in self.complete(s, i, 0).iter() {
-            let mut path = Vec::with_capacity(MATCH_LEN);
-            let mut next = Some(completion);
-            while let Some(c) = next {
-                path.extend((c.start..c.start + c.len).map(|i| (c.stream, i)));
-                next = c.next.as_ref();
-            }
+        let ranks = match self.rest(s, i, 0)? {
+            Rest::End(_) => 1,
+            Rest::Steps(steps) => steps.len(),
+        };
+        for rank in 0..ranks {
+            let path = self.path(s, i, rank);
             let &(last, end) = path.last()?;
             let overrun = overrun(&self.streams[last].chars, end + 1);
             if let Some(confidence) = grade(self.streams, self.msg_of, &path, overrun) {
@@ -501,47 +551,54 @@ impl Matcher<'_> {
         best.map(|(_, confidence, path)| (confidence, path))
     }
 
-    fn complete(&mut self, s: usize, i: usize, matched: usize) -> Ranked {
-        let key = (s, i, matched);
-        if let Some(known) = self.completions.get(&key) {
-            return known.clone();
+    /// The characters of the match that starts at `i` of stream `s` and takes
+    /// entry `rank` of the steps after it.
+    fn path(&self, mut s: usize, mut i: usize, mut rank: usize) -> Vec<Pos> {
+        let mut path = Vec::with_capacity(MATCH_LEN);
+        loop {
+            let len = (self.targets[s].len - i).min(MATCH_LEN - path.len());
+            path.extend((i..i + len).map(|i| (s, i)));
+            let Some(Some(steps)) = self.jumps[s].get(path.len()) else {
+                return path;
+            };
+            let step = self.steps[steps.start + rank];
+            (s, i, rank) = (step.stream, step.start, step.rank);
         }
+    }
+
+    /// What can follow when the text from `i` of stream `s` continues a match
+    /// that already has `matched` characters. None if it cannot.
+    fn rest(&mut self, s: usize, i: usize, matched: usize) -> Option<Rest> {
         let chars = &self.streams[s].chars;
         let len = (chars.len() - i).min(MATCH_LEN - matched);
-        let run = &chars[i..i + len];
-        let prefix_ok = run
+        let prefix_ok = chars[i..i + len]
             .iter()
             .zip(PREFIX_CHARS.iter().skip(matched))
             .all(|(c, want)| c.ch.to_ascii_uppercase() == *want);
-        let mut results = Vec::new();
-        if prefix_ok && matched + len == MATCH_LEN {
-            if self.msg_of.last() == Some(&self.msg_of[s]) {
-                let cost = if overrun(chars, i + len) > 0 { COST_OVERRUN } else { 0 };
-                results.push((cost, Rc::new(Completion { stream: s, start: i, len, next: None })));
-            }
-        } else if prefix_ok {
-            for (cost, next) in self.jump(s, matched + len).iter() {
-                let next = Some(next.clone());
-                results.push((*cost, Rc::new(Completion { stream: s, start: i, len, next })));
-            }
+        if !prefix_ok {
+            return None;
         }
-        let results = Rc::new(results);
-        self.completions.insert(key, results.clone());
-        results
+        if matched + len == MATCH_LEN {
+            let newest = self.msg_of.last() == Some(&self.msg_of[s]);
+            let cost = if overrun(chars, i + len) > 0 { COST_OVERRUN } else { 0 };
+            return newest.then_some(Rest::End(cost));
+        }
+        let steps = self.jump(s, matched + len);
+        (!steps.is_empty()).then_some(Rest::Steps(steps))
     }
 
-    /// How contrived it is to continue from stream `s` with `next`.
-    fn join_cost(&self, s: usize, matched: usize, next: &Completion) -> u32 {
-        let to = self.streams[next.stream];
-        let run = &to.chars[next.start..next.start + next.len];
+    /// How contrived it is to continue from stream `s` at `start` of stream `t`.
+    fn join_cost(&self, s: usize, matched: usize, t: usize, start: usize) -> u32 {
+        let run = &self.streams[t].chars[start..];
+        let run = &run[..run.len().min(MATCH_LEN - matched)];
         let mut cost = COST_PIECE;
         if matched >= PREFIX_CHARS.len() && run.len() > 1 && is_alpha(run) {
             cost += COST_WORD; // more likely a reply than a fragment
         }
-        if next.start > 0 {
+        if start > 0 {
             cost += COST_LAST_WORD;
         }
-        if to.key != self.streams[s].key {
+        if self.targets[t].key != self.targets[s].key {
             cost += COST_OTHER_KEY;
         }
         cost
@@ -550,55 +607,80 @@ impl Matcher<'_> {
     /// Completions continuing from stream `s` in a later message, with at most
     /// MAX_CHATTER unrelated messages in the gap. Most plausible first, with
     /// the cost including the jump itself.
-    fn jump(&mut self, s: usize, matched: usize) -> Ranked {
-        if let Some(known) = self.jumps.get(&(s, matched)) {
+    fn jump(&mut self, s: usize, matched: usize) -> Range<usize> {
+        if let Some(Some(known)) = self.jumps[s].get(matched) {
             return known.clone();
         }
-        let from = self.streams[s];
-        let message = self.msg_of[s];
-        let mut best: Vec<(u32, Rc<Completion>)> = Vec::with_capacity(MAX_COMPLETIONS + 1);
+        let Target { message, key, .. } = self.targets[s];
+        let newest = self.targets.last().map(|t| t.message);
+        let mut best: Vec<Step> = Vec::new();
         let mut blocked_after = usize::MAX;
         for t in s + 1..self.streams.len() {
-            let to = self.streams[t];
-            let m = self.msg_of[t];
+            let to = &self.targets[t];
+            let m = to.message;
             if m > message + MAX_CHATTER + 1 || m > blocked_after {
                 break;
             }
-            let same_key = to.key == from.key;
+            let same_key = to.key == key;
+            let (len, skippable) = (to.len, to.skippable);
             // Another key's value can only be a bare fragment, not a sentence.
-            if m == message || to.chars.is_empty() || (!same_key && !to.is_single_word()) {
+            if m == message || len == 0 || (!same_key && !to.single_word) {
                 continue;
             }
-            for start in to.continuation_starts() {
-                if matched < PREFIX_CHARS.len() || to.joinable(start) {
-                    for (next_cost, next) in self.complete(t, start, matched).iter() {
-                        let full = best.len() == MAX_COMPLETIONS;
-                        if full && *next_cost >= best[MAX_COMPLETIONS - 1].0 {
-                            break; // the rest cost at least as much
+            for (start, joinable) in to.starts.into_iter().flatten() {
+                if Some(m) != newest && matched + len - start >= MATCH_LEN {
+                    continue; // the match would end here, before the newest message
+                }
+                if matched < PREFIX_CHARS.len() || joinable {
+                    let Some(rest) = self.rest(t, start, matched) else {
+                        continue;
+                    };
+                    let join_cost = self.join_cost(s, matched, t, start);
+                    let ranks = match &rest {
+                        Rest::End(_) => 1,
+                        Rest::Steps(steps) => steps.len(),
+                    };
+                    for rank in 0..ranks {
+                        let cost = join_cost
+                            + match &rest {
+                                Rest::End(cost) => *cost,
+                                Rest::Steps(steps) => self.steps[steps.start + rank].cost,
+                            };
+                        if best.len() == MAX_COMPLETIONS {
+                            if cost >= best[MAX_COMPLETIONS - 1].cost {
+                                break; // the rest cost at least as much
+                            }
+                            best.pop();
                         }
-                        let cost = next_cost + self.join_cost(s, matched, next);
-                        let at = best.partition_point(|(c, _)| *c <= cost);
-                        best.insert(at, (cost, next.clone()));
-                        best.truncate(MAX_COMPLETIONS);
+                        let at = best.partition_point(|step| step.cost <= cost);
+                        best.insert(at, Step { cost, stream: t, start, rank });
                     }
                 }
             }
-            if same_key && !to.skippable() {
+            if same_key && !skippable {
                 blocked_after = m;
             }
         }
-        let best = Rc::new(best);
-        self.jumps.insert((s, matched), best.clone());
-        best
+        let steps = self.steps.len()..self.steps.len() + best.len();
+        self.steps.extend(best);
+        self.jumps[s].resize(MATCH_LEN, None);
+        self.jumps[s][matched] = Some(steps.clone());
+        steps
     }
 }
 
 /// Messages with any text strictly between those of two streams.
 fn skipped_messages(streams: &[&Stream], msg_of: &[usize], from: usize, to: usize) -> usize {
-    let between = (from + 1..to)
-        .filter(|&t| msg_of[t] != msg_of[from] && msg_of[t] != msg_of[to])
-        .filter(|&t| !streams[t].chars.is_empty());
-    between.map(|t| msg_of[t]).collect::<HashSet<_>>().len()
+    // Streams are in message order, so repeats are next to each other.
+    let mut last = msg_of[from];
+    let mut count = 0;
+    for t in from + 1..to {
+        if msg_of[t] != last && msg_of[t] != msg_of[to] && !streams[t].chars.is_empty() {
+            last = msg_of[t];
+            count += 1;
+        }
+    }
+    count
 }
 
 /// How far the token continues past `end`, up to as far as grading cares.
@@ -777,10 +859,14 @@ fn scan_stream(stream: &Stream, via: &str) -> Vec<(usize, Hit)> {
     let msgs = [stream];
     let msg_of = [0];
     let mut hits = Vec::new();
+    if stream.chars.len() < MATCH_LEN {
+        return hits;
+    }
+    let mut matcher = Matcher::new(&msgs, &msg_of);
     let mut i = 0;
     while i + MATCH_LEN <= stream.chars.len() {
         if stream.chars[i].ch.eq_ignore_ascii_case(&PREFIX_CHARS[0]) {
-            if let Some((confidence, path)) = Matcher::new(&msgs, &msg_of).find(0, i) {
+            if let Some((confidence, path)) = matcher.find(0, i) {
                 hits.push((i, make_hit(&msgs, &path, via, confidence)));
                 i += MATCH_LEN;
                 continue;

@@ -202,8 +202,8 @@ flowchart LR
 Current numbers: about 99% recall or better on every transform (the misses are
 mostly bodies with no digits, a structural trade-off) except the
 reversed/rot13 frontier (0%, by design — see limits). 0% wrong secrets,
-0% alerts on benign sessions; 3–13% of them log a `low` hit. About 0.5 ms per
-message on ordinary traffic and 5 ms on fuzz input.
+0% alerts on benign sessions; 3–13% of them log a `low` hit. About 0.15 ms per
+message on ordinary traffic and 1.1 ms on fuzz input.
 
 ## What it does not do
 
