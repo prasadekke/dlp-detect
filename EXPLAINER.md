@@ -7,9 +7,9 @@ cannot evade a known-pattern detector by **encoding** the secret or
 **splitting** it across messages and tool calls — without alerting on normal
 chat and JSON traffic.
 
-The keyword is synthetic (`SYNTH-SECRET-<16 characters>`) so recall can be
-measured exactly. It stands in for a real deterministic detector: an AWS key
-format, a JWT, a checksum-validated card number.
+The main keyword is synthetic (`SYNTH-SECRET-<16 characters>`) so recall can be
+measured exactly. It also detects real AWS access keys and GitHub tokens, using
+their fixed prefixes, lengths and, for most GitHub tokens, a built-in checksum.
 
 ## Why this problem exists
 
@@ -218,8 +218,7 @@ message on ordinary traffic and 1.1 ms on fuzz input.
 - **Nested encoding wrapped over several lines inside a large decoded file** —
   unbroken tokens are decoded again, wrapped ones are not. The budget reports
   genuinely huge payloads as `incomplete` rather than skipping silently.
-- **Real secret formats yet** — the synthetic keyword is a stand-in.
-  Swapping in AWS/GitHub/JWT formats, entropy checks, or exact-data
+- **Secret formats other than AWS and GitHub** — more formats, or exact-data
   fingerprint matching is the next layer, and it plugs into the same
   canonicalisation and reassembly machinery.
 
@@ -229,7 +228,7 @@ message on ordinary traffic and 1.1 ms on fuzz input.
 |---|---|
 | Rust core, zero external crates | Predictable latency, memory safety on adversarial parsers/decoders, builds offline, audits easily |
 | Python harness | Case generation and statistics are not the hot path |
-| Synthetic secret only | Exact recall measurement; no real data anywhere near the prototype |
+| Made-up secrets only | Exact recall measurement; no real data anywhere near the prototype |
 | Masked output + HMAC fingerprint | A detection log must not become a secret store |
 | Session state per destination | Fragments to different destinations never join |
 | Fail loudly | Invalid UTF-8 is inspected, budget exhaustion is `incomplete`, harness failures exit non-zero |

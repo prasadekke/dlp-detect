@@ -8,7 +8,9 @@ drop plain → transformed and verifies the *exact* secret via hash.
 New here? Start with [EXPLAINER.md](EXPLAINER.md) — diagrams and the
 reasoning behind the design.
 
-Synthetic data only (`SYNTH-SECRET-<16 chars>`). No network. The Rust core has
+It detects AWS access keys, GitHub tokens, and a synthetic format
+(`SYNTH-SECRET-<16 chars>`) used to measure recall. Tests use only made-up values.
+No network: a key's format is checked, not whether it works. The Rust core has
 **zero external crates** — it builds offline and audits easily. Full secrets
 are never printed; output is masked plus a keyed hash (HMAC-SHA-256).
 
@@ -25,8 +27,8 @@ python3 harness/metamorphic.py --cases 500 --seed 7
 Batch mode (what the harness drives): lines of `destination<TAB>payload` on
 stdin, read as bytes — invalid UTF-8 is decoded lossily and inspected, never
 silently skipped. Per input line it prints one
-`DETECTED <masked> hash=<hmac> via=<view> confidence=<tier>` line per hit,
-then `done`. A line `---` resets the session.
+`DETECTED <masked> type=<kind> hash=<hmac> via=<view> confidence=<tier>` line per
+hit, then `done`. A line `---` resets the session.
 
 If a message is too large to scan fully, the line `incomplete` comes before
 `done`: no hit then proves nothing.
@@ -46,7 +48,7 @@ printf 'ext\tpart 1: SYNTH-SECRET-ABCD\next\tpart 2: 1234EFGH5678\n' \
 ```sh
 $ printf 'chat\tSYNTH-SECRET-ABCD1234EFGH5678\nchat\tlunch at noon?\n' \
     | ./target/release/dlp-detect --batch
-DETECTED SYNTH-SECRET-AB... hash=12a0d7ed... via=plain confidence=high
+DETECTED SYNTH-SECRET-AB... type=synthetic hash=12a0d7ed... via=plain confidence=high
 done
 done
 ```
@@ -79,6 +81,29 @@ block   {"tool": "send_message", "body": "1234EFGH5678"}
 
 The first piece has already gone out by the time the second is blocked. To avoid
 that, hold messages until the conversation has been checked.
+
+## AWS and GitHub credentials
+
+| `type` | Format | Confidence |
+|---|---|---|
+| `github-token` | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` tokens with a checksum | `high` if the checksum fits; otherwise at most `low`, or `medium` for long `ghr_` tokens |
+| `github-token` | `github_pat_` fine-grained tokens | `high`; `medium` if sent in pieces |
+| `github-token` | `ghs_<app id>_<JWT>`, the longer format from 2026 | `high`; `medium` if sent in pieces |
+| `aws-access-key-id` | `AKIA` or `ASIA` + 16 characters | `high`; `medium` if in pieces or without a digit |
+| `aws-secret-access-key` | 40 characters after a name such as `aws_secret_access_key`, or near a key ID | `high` after its name, `medium` otherwise |
+
+They are found in the same encodings as the synthetic secret, and when split across
+messages. The keys in the AWS documentation (`...EXAMPLE`) are only logged. Limits:
+
+- An AWS secret key with no name and no key ID nearby is not reported. It is just 40
+  random characters.
+- These formats are matched exactly. Changed case, or spaces or dashes between the
+  characters, defeats the match.
+- Short replies between the pieces of a key can complete it wrongly. That alert
+  names the wrong value, but the real key is still found when it is completed.
+- In App tokens, a header or payload of 800 characters or more is not matched. The
+  usual token is about 520 characters in total.
+- Session tokens, other cloud providers and private keys are not covered.
 
 ## Design
 
@@ -121,7 +146,7 @@ mark the current frontier honestly.
 
 ## Deliberately not here yet
 
-Real secret formats, provenance/redaction span mapping, ML layers, policy
+Other secret formats, provenance/redaction span mapping, ML layers, policy
 engine, agent/MCP hooks. Known limits:
 
 - Reversed, rot13 and paraphrased secrets are missed.

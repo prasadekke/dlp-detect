@@ -5,7 +5,8 @@
 //!      stripping, JSON-escape / URL / base64 / hex decoding (mixed, depth-capped).
 //!   2. Deterministic detector: synthetic secret format
 //!      `SYNTH-SECRET-<16 alnum>`, graded into confidence tiers by how much the
-//!      match looks like a secret rather than joined-up prose.
+//!      match looks like a secret rather than joined-up prose. AWS and GitHub
+//!      credentials are matched by their own formats (`keys`).
 //!   3. Session fragment reassembly: bounded per-destination history. A message
 //!      alerts only if it contains or completes a secret, so earlier detections
 //!      neither re-alert nor hide fragments that are still in flight. Fragments
@@ -15,12 +16,13 @@
 //! Confidence policy: `High` and `Medium` are alerts. `Low` is log-only —
 //! record it for tuning, never block or page on it alone.
 //!
-//! Synthetic data only. No network, no external crates.
+//! Tests use made-up values only. No network, no external crates.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 mod hmac;
+mod keys;
 pub use hmac::hmac_sha256;
 
 /// A detection hit. `secret` is the full matched value; callers that log
@@ -28,6 +30,9 @@ pub use hmac::hmac_sha256;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub secret: String,
+    /// What was found: `synthetic`, `aws-access-key-id`, `aws-secret-access-key`
+    /// or `github-token`.
+    pub kind: &'static str,
     pub via: String,
     pub confidence: Confidence,
 }
@@ -52,8 +57,13 @@ impl Confidence {
 impl Hit {
     /// Masked form for logs: prefix + first 2 characters of the body.
     pub fn masked(&self) -> String {
-        let body = self.secret.strip_prefix(PREFIX).unwrap_or("");
-        format!("{PREFIX}{}...", body.get(..2).unwrap_or(""))
+        let prefix = match self.kind {
+            "synthetic" => PREFIX.len(),
+            "aws-secret-access-key" => 0,
+            _ if self.secret.starts_with("github_pat_") => "github_pat_".len(),
+            _ => 4,
+        };
+        format!("{}...", self.secret.get(..prefix + 2).unwrap_or(""))
     }
 
     /// Keyed fingerprint (HMAC-SHA-256, first 128 bits, hex). Lets a key holder
@@ -876,7 +886,7 @@ fn make_hit(msgs: &[&Stream], path: &[Pos], via: &str, confidence: Confidence) -
         .iter()
         .map(|&(m, i)| msgs[m].chars[i].ch.to_ascii_uppercase() as char)
         .collect();
-    Hit { secret: format!("{PREFIX}{body}"), via: via.to_string(), confidence }
+    Hit { secret: format!("{PREFIX}{body}"), kind: "synthetic", via: via.to_string(), confidence }
 }
 
 /// Find all secrets inside one stream, with the index each match starts at.
@@ -1112,6 +1122,7 @@ pub fn scan_report(payload: &str) -> ScanReport {
     let (views, incomplete) = decoded_views(payload.trim());
     let hits = best_hits(views.iter().flat_map(|(view, via)| {
         let mut hits = scan_text(view, via);
+        hits.extend(keys::scan(view, via));
         if via.starts_with(JSON_VALUES) || via.contains(JSON_STREAM) {
             hits.iter_mut().for_each(|h| h.confidence = Confidence::Low);
         }
@@ -1139,12 +1150,20 @@ struct Field {
     /// A match starting here was completed by a message of one or two characters,
     /// which may have been the answer to a menu. Only the first such guess alerts.
     guessed: bool,
+    /// For AWS and GitHub credentials sent in pieces.
+    pieces: keys::Pieces,
 }
 
 impl Field {
     fn new(key: Option<String>, text: String) -> Self {
         let stream = Stream { key, ..Stream::default() };
-        let mut field = Field { text, stream, prefix_starts: Vec::new(), guessed: false };
+        let mut field = Field {
+            text,
+            stream,
+            prefix_starts: Vec::new(),
+            guessed: false,
+            pieces: keys::Pieces::default(),
+        };
         field.rebuild();
         field
     }
@@ -1163,6 +1182,7 @@ impl Field {
             // path joins it correctly instead of guessing the split byte.
             decoded = url_decode(&decoded);
         }
+        self.pieces = keys::Pieces::new(&decoded, self.stream.key.as_deref());
         self.stream.chars = tokenise(&decoded);
         self.prefix_starts = prefix_starts(&self.stream.chars);
     }
@@ -1294,6 +1314,7 @@ impl Session {
         }
         dest.messages.push_back(message);
         hits.extend(plain_hits(&mut dest.messages));
+        hits.extend(key_hits(&mut dest.messages));
 
         // Trim history: oldest messages first, then the head of the newest.
         let mut total: usize = dest.messages.iter().map(Message::size).sum();
@@ -1320,6 +1341,28 @@ impl Session {
         }
         ScanReport { hits: best_hits(hits), incomplete: report.incomplete }
     }
+}
+
+/// AWS and GitHub credentials completed by the newest message. A start that led
+/// to an alert is used up, so later messages do not alert again.
+fn key_hits(messages: &mut VecDeque<Message>) -> Vec<Hit> {
+    let mut location = Vec::new();
+    let mut entries = Vec::new();
+    for (m, message) in messages.iter().enumerate() {
+        for (f, field) in message.fields.iter().enumerate() {
+            location.push((m, f));
+            let key = field.stream.key.as_deref();
+            entries.push(keys::Entry { message: m, key, pieces: &field.pieces });
+        }
+    }
+    let found = keys::completed(&entries);
+    for (e, hit, guess) in &found {
+        if hit.confidence > Confidence::Low {
+            let (m, f) = location[*e];
+            messages[m].fields[f].pieces.alerted(*guess);
+        }
+    }
+    found.into_iter().map(|(_, hit, _)| hit).collect()
 }
 
 /// Plain fragments completed by the newest message. Confident matches use up
@@ -1469,7 +1512,9 @@ fn encoded_hits(history: &VecDeque<Message>, newest: &Field, limit: usize) -> Ve
         hits.extend(new_hits(&before, new, hex_streams, "reassembled-hex"));
         if !hits.is_empty() {
             if doubtful {
-                hits.iter_mut().for_each(|h| h.confidence = Confidence::Low);
+                // The prefix of a real credential does not decode by chance.
+                let synthetic = hits.iter_mut().filter(|h| h.kind == "synthetic");
+                synthetic.for_each(|h| h.confidence = Confidence::Low);
             }
             break;
         }
@@ -1493,7 +1538,10 @@ fn new_hits(before: &str, newest: &str, decode: fn(&str) -> Vec<String>, via: &s
     }
     let before = &before[start..];
     let find = |text: &str| -> Vec<Hit> {
-        decode(text).iter().flat_map(|t| scan_text(t, via)).collect()
+        decode(text)
+            .iter()
+            .flat_map(|t| scan_text(t, via).into_iter().chain(keys::scan(t, via)))
+            .collect()
     };
     let mut after = find(&format!("{before}{newest}"));
     if !after.is_empty() {

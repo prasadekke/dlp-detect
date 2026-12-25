@@ -501,3 +501,123 @@ fn nested_encoding_in_a_large_file() {
     let twice = b64_encode(b64_encode(format!("{filler}{SECRET}\n{filler}").as_bytes()).as_bytes());
     assert_eq!(scan(&twice)[0].secret, SECRET);
 }
+
+// Credentials below are put together at run time, so that no secret scanner takes
+// this file for a leak.
+
+fn github(prefix: &str) -> String {
+    // The published sample of a classic token.
+    format!("{prefix}{}{}", "zQWBuTSOoRi4A9spHcVY5ncnsDkx", "kJ0mLq17")
+}
+
+const AWS_ID: &str = concat!("AKIA", "QX7ZT4MNB2WLRK5D");
+
+fn aws_secret() -> String {
+    format!("{}{}", "q8Zr/T2mVx+Lw9KcYb4N", "sJ7dHf3GpQa6RuEiXo1C")
+}
+
+fn alerts(hits: &[Hit]) -> Vec<(&str, &str)> {
+    let hits = hits.iter().filter(|h| h.confidence > Confidence::Low);
+    hits.map(|h| (h.kind, h.secret.as_str())).collect()
+}
+
+#[test]
+fn github_tokens() {
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        let token = github(prefix);
+        for text in [format!("use {token}."), format!("TOKEN={token}x9"), b64_encode(token.as_bytes())] {
+            assert_eq!(alerts(&scan(&text)), [("github-token", token.as_str())]);
+        }
+        // One character changed: the checksum no longer fits.
+        assert!(alerts(&scan(&token.replace('R', "S"))).is_empty());
+    }
+    assert_eq!(scan(&github("ghp_"))[0].masked(), "ghp_zQ...");
+    let fine = format!("{}{}_{}", "github_pat_", "11ABCDEFG0hijklmnopqrs", "a1B2c3D4e5F6g7H8i9J0".repeat(3));
+    let fine = &fine[..93];
+    assert_eq!(alerts(&scan(&format!("({fine})"))), [("github-token", fine)]);
+    // Placeholders.
+    assert!(scan("ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx github_pat_ ghp_...").is_empty());
+}
+
+#[test]
+fn github_app_token() {
+    let header = b64_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload = b64_encode(br#"{"iss":123,"exp":1800000000}"#);
+    let token = format!("ghs_12345_{header}.{payload}.{}", "aB3-xY_9".repeat(43));
+    let token = token.replace('=', "");
+    let (token, _) = token.split_at(token.len() - 2); // 342-character signature
+    assert_eq!(alerts(&scan(&format!("Bearer {token}\n"))), [("github-token", token)]);
+    // Cut off inside the signature, then completed.
+    let (a, b) = token.split_at(300);
+    let hits = session(&[a, "ok", b]);
+    assert!(hits[0].is_empty() && hits[1].is_empty());
+    assert_eq!(alerts(&hits[2]), [("github-token", token)]);
+    // An ordinary JWT is not a GitHub token.
+    assert!(scan(&token["ghs_12345_".len()..]).is_empty());
+}
+
+#[test]
+fn aws_keys() {
+    let secret = aws_secret();
+    assert_eq!(alerts(&scan(&format!("id {AWS_ID}, region eu"))), [("aws-access-key-id", AWS_ID)]);
+    for text in [
+        format!("aws_secret_access_key = {secret}"),
+        format!(r#"{{"SecretAccessKey":"{secret}"}}"#),
+        format!("AWS_SECRET_KEY='{secret}'"),
+        format!("the secret access key is {secret}"),
+    ] {
+        assert_eq!(alerts(&scan(&text)), [("aws-secret-access-key", secret.as_str())], "{text}");
+    }
+    // Without a name or a key ID it is just 40 random characters.
+    assert!(scan(&secret).is_empty());
+    assert!(alerts(&scan(&format!("{AWS_ID} {secret}"))).contains(&("aws-secret-access-key", &secret)));
+    assert_eq!(alerts(&session(&[AWS_ID, "thanks", &secret])[2]).len(), 1);
+    // The keys in the AWS documentation are only logged.
+    let docs = format!("AKIAIOSFODNN7EXAMPLE aws_secret_access_key={}{}", "wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
+    assert_eq!(scan(&docs).len(), 2);
+    assert!(alerts(&scan(&docs)).is_empty());
+    // A commit hash is not a secret key.
+    assert!(scan("aws_secret_access_key a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0").is_empty());
+}
+
+#[test]
+fn credentials_in_pieces() {
+    let token = github("ghp_");
+    let secret = format!("aws_secret_access_key={}", aws_secret());
+    for (whole, value) in [(token.as_str(), token.as_str()), (AWS_ID, AWS_ID), (&secret, &secret[22..])] {
+        let (a, b) = whole.split_at(whole.len() - 11);
+        let wrap = |s: &str| format!(r#"{{"id":"call_1","text":"{s}"}}"#);
+        for msgs in [
+            vec![a.to_string(), b.to_string()],
+            vec![a.to_string(), "OK".into(), "1".into(), "sounds good".into(), format!("{b} thanks")],
+            vec![wrap(a), wrap(b)],
+        ] {
+            let mut s = Session::new();
+            let hits: Vec<Vec<Hit>> = msgs.iter().map(|m| s.inspect("x", m)).collect();
+            assert_eq!(alerts(hits.last().unwrap())[0].1, value, "{msgs:?}");
+            assert!(hits[..hits.len() - 1].iter().all(|h| alerts(h).is_empty()));
+            // Used up: no second alert.
+            assert!(alerts(&s.inspect("x", b)).is_empty());
+        }
+        // Different destinations never join.
+        let mut s = Session::new();
+        s.inspect("x", a);
+        assert!(s.inspect("y", b).is_empty());
+    }
+    // Words after a mention of the prefix.
+    assert!(session(&["keys start with AKIA", "PACIFIC", "JUNIJUN 4719 merged", "A3", "KAVETIB"])
+        .iter()
+        .all(|h| alerts(h).is_empty()));
+}
+
+#[test]
+fn hostile_repetition_is_fast() {
+    // Each of these makes every few characters look like the start of a key.
+    for unit in ["AKIA", "ghp_", "-ghs_1_eyJ.eyJ", "ghs_1_eyJ", "github_pat_", "secretaccesskey"] {
+        let text = unit.repeat(300_000 / unit.len());
+        let started = std::time::Instant::now();
+        assert!(alerts(&scan(&text)).is_empty());
+        // Generous, as this also runs unoptimised on slow machines.
+        assert!(started.elapsed().as_secs() < 5, "{unit}");
+    }
+}

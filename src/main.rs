@@ -5,8 +5,8 @@
 //!   dlp-detect --batch    read `destination<TAB>payload` lines on stdin
 //!                         (bytes; invalid UTF-8 is decoded lossily, never
 //!                         silently skipped). For each input line, print one
-//!                         `DETECTED <masked> hash=<hmac> via=<view>
-//!                         confidence=<tier>` line per hit, then `done`.
+//!                         `DETECTED <masked> type=<kind> hash=<hmac>
+//!                         via=<view> confidence=<tier>` line per hit, then `done`.
 //!                         A line `---` resets the session and prints
 //!                         `reset` then `done`. Session state persists
 //!                         across lines (fragment reassembly); a
@@ -78,8 +78,9 @@ fn batch() {
             for hit in &report.hits {
                 let _ = writeln!(
                     out,
-                    "DETECTED {} hash={} via={} confidence={}",
+                    "DETECTED {} type={} hash={} via={} confidence={}",
                     hit.masked(),
+                    hit.kind,
                     hit.fingerprint(&key),
                     hit.via,
                     hit.confidence.as_str()

@@ -28,6 +28,7 @@ import secrets as entropy
 import string
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -342,6 +343,158 @@ def benign_session(rng: random.Random, as_json: bool) -> list[str]:
     return [json_message(key, t, rng) for t in texts]
 
 
+# ---------- AWS and GitHub credentials ----------
+# Random values in the real formats, made at run time: none is a working key, and
+# none is stored here, where secret scanners would rightly complain.
+
+ALNUM = string.digits + string.ascii_uppercase + string.ascii_lowercase
+
+
+def chars(rng: random.Random, alphabet: str, k: int) -> str:
+    return "".join(rng.choices(alphabet, k=k))
+
+
+def github_classic(rng: random.Random) -> str:
+    body = chars(rng, ALNUM, 30)
+    crc, check = zlib.crc32(body.encode()), ""
+    for _ in range(6):
+        crc, digit = divmod(crc, 62)
+        check = ALNUM[digit] + check
+    return "gh" + rng.choice("pousr") + "_" + body + check
+
+
+def github_app(rng: random.Random) -> str:
+    def part(data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    header = part({"alg": "RS256", "typ": "JWT"})
+    payload = part({"iss": rng.randint(1, 10**6), "jti": chars(rng, ALNUM, 40)})
+    return f"ghs_{rng.randint(10**4, 10**7)}_{header}.{payload}.{chars(rng, ALNUM + '-_', 342)}"
+
+
+def aws_id(rng: random.Random) -> str:
+    return rng.choice(["AKIA", "ASIA"]) + chars(rng, string.ascii_uppercase + "234567", 16)
+
+
+def aws_secret(rng: random.Random) -> str:
+    return chars(rng, ALNUM + "/+", 40)
+
+
+CREDENTIALS = {
+    "github classic": github_classic,
+    "github fine-grained": lambda rng: f"github_pat_{chars(rng, ALNUM, 22)}_{chars(rng, ALNUM, 59)}",
+    "github app": github_app,
+    "aws key id": aws_id,
+}
+AWS_NAMES = ["aws_secret_access_key = ", "AWS_SECRET_ACCESS_KEY=", "export AWS_SECRET_ACCESS_KEY='",
+             "the secret access key is ", '"SecretAccessKey": "', "secretAccessKey: "]
+
+CREDENTIAL_TRANSFORMS = {
+    "plain": lambda k, rng: [f"use {k} for the test."],
+    "env file": lambda k, rng: [f"DEBUG=1 TOKEN={k} PORT=80"],
+    "url": lambda k, rng: [f"git clone https://x:{k}@github.com/a/b.git"],
+    "json": lambda k, rng: [json_message(word(rng), k, rng)],
+    "json in json": lambda k, rng: [json.dumps({"arguments": json.dumps({"q": f"key {k}"})})],
+    "zero-width": lambda k, rng: ["\u200b".join(k)],
+    "base64": lambda k, rng: [f"data {b64(f'x {k} y')}"],
+    "hex": lambda k, rng: [hexs(f"x {k}")],
+    "percent": lambda k, rng: [pct(k)],
+    "base64 file": lambda k, rng: [in_large_file(k, rng)],
+    "split 2": lambda k, rng: split_into(k, 2, rng),
+    "split 3": lambda k, rng: split_into(k, 3, rng),
+    # Shorter endings could just as well be one of the replies.
+    "split 2, 5 replies": lambda k, rng: with_replies(split_before(k, 8, rng), 5, rng),
+    "split 2, 5 picks": lambda k, rng: with_picks(split_before(k, 8, rng), 5, rng),
+    "split 2, then prose": lambda k, rng: append_prose(split_into(k, 2, rng), rng),
+    "split 2, json": lambda k, rng: json_split(split_into(k, 2, rng), rng),
+    "split 2, json replies": lambda k, rng: json_split(split_before(k, 8, rng), rng, 5),
+    "split 2, base64": lambda k, rng: split_into(b64(k), 2, rng),
+}
+
+
+def lookalikes(rng: random.Random) -> list[str]:
+    """Twenty messages of values that resemble credentials but are not."""
+    hexed = string.digits + "abcdef"
+
+    def one() -> str:
+        return rng.choice([
+            f"commit {chars(rng, hexed, 40)}",
+            f"sha256:{chars(rng, hexed, 64)}",
+            f"integrity sha512-{chars(rng, ALNUM + '+/', 86)}==",
+            f"digest {chars(rng, ALNUM + '+/', 40)}",
+            f"request {chars(rng, hexed, 8)}-{chars(rng, hexed, 4)}-4{chars(rng, hexed, 3)}",
+            f"Bearer eyJ{chars(rng, ALNUM, 30)}.eyJ{chars(rng, ALNUM, 60)}.{chars(rng, ALNUM, 43)}",
+            f"arn:aws:iam::{rng.randint(10**11, 10**12 - 1)}:role/{word(rng)}",
+            f"role AROA{chars(rng, string.ascii_uppercase + '234567', 17)}",
+            "tokens start with ghp_ or github_pat_", "set GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx",
+            "keys start with AKIA", "rotate the aws_secret_access_key", "aws_secret_access_key=",
+            "example: AKIAIOSFODNN7EXAMPLE and " + "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",
+            "ASIA PACIFIC", benign_text(rng), benign_text(rng), *menu_picks(2, rng),
+        ])
+    return [one() for _ in range(20)]
+
+
+def check_credentials(binary: Path, cases: int, rng: random.Random, min_recall: float,
+                      max_fp: float) -> list[str]:
+    """Every credential type under every transform. Only alerts count."""
+    failures = []
+
+    def alerting(messages: list[list[str]], wanted: list[str]) -> tuple[float, float]:
+        got = run_cases(binary, messages)
+        prints = [fingerprint(w) for w in wanted]
+        right = sum(g.get(p, "low") != "low" for g, p in zip(got, prints))
+        wrong = sum(any(h != p and c != "low" for h, c in g.items()) for g, p in zip(got, prints))
+        return right / len(got), wrong / len(got)
+
+    def report(kind: str, name: str, messages: list[list[str]], wanted: list[str]) -> None:
+        right, wrong = alerting(messages, wanted)
+        print(f"{kind:<20} {name:<22} {right:>8.1%} alert {wrong:>7.1%} wrong")
+        # Capital replies and pieces of a key ID can fit together in two ways, which
+        # is then only logged.
+        ambiguous = kind == "aws key id" and "replies" in name
+        if right < (min(min_recall, 0.95) if ambiguous else min_recall):
+            failures.append(f"{kind}, {name}: {right:.1%} alert")
+        # Replies can complete half a key by chance. That names the wrong value, but
+        # half a real key was sent, so the alert itself is right.
+        if wrong > 0.01 and "replies" not in name and "picks" not in name:
+            failures.append(f"{kind}, {name}: {wrong:.1%} wrong")
+
+    for kind, make in CREDENTIALS.items():
+        for name, fn in CREDENTIAL_TRANSFORMS.items():
+            n = max(1, cases // 10) if "file" in name else cases
+            keys = [make(rng) for _ in range(n)]
+            if kind == "aws key id" and ("replies" in name or "picks" in name):
+                # Without a digit (~4%) its pieces look just like capital replies.
+                keys = [k if any(c.isdigit() for c in k) else k[:-1] + "7" for k in keys]
+            report(kind, name, [fn(k, rng) for k in keys], keys)
+    keys = [aws_secret(rng) for _ in range(cases)]
+    names = [rng.choice(AWS_NAMES) for _ in keys]
+    halves = [split_into(k, 2, rng) for k in keys]
+    for name, messages in {
+        "named": [[n + k] for n, k in zip(names, keys)],
+        "named, base64": [[b64(n + k)] for n, k in zip(names, keys)],
+        "json": [[json.dumps({"SecretAccessKey": k})] for k in keys],
+        "name, then key": [["aws_secret_access_key:", k] for k in keys],
+        "named, split 2": [[n + a, b] for n, (a, b) in zip(names, halves)],
+        "json, split 2": [[json.dumps({"SecretAccessKey": p}) for p in h] for h in halves],
+    }.items():
+        report("aws secret key", name, messages, keys)
+    # The key ID is a second, expected hit here.
+    for name, sep in (("next to key id", True), ("after key id", False)):
+        ids = [aws_id(rng) for _ in keys]
+        messages = [[f"{i} {k}"] if sep else [i, "thanks", k] for i, k in zip(ids, keys)]
+        right = alerting(messages, keys)[0]
+        print(f"{'aws secret key':<20} {name:<22} {right:>8.1%} alert")
+        if right < min_recall:
+            failures.append(f"aws secret key, {name}: {right:.1%} alert")
+    sessions = [lookalikes(rng) for _ in range(max(200, cases))]
+    got = run_cases(binary, sessions)
+    alerts = sum(any(c != "low" for c in g.values()) for g in got) / len(got)
+    print(f"{'benign lookalikes':<43} {alerts:>8.1%} alert")
+    if alerts > max_fp:
+        failures.append(f"benign lookalikes: {alerts:.1%} alert")
+    return failures
+
+
 def run_cases(binary: Path, cases: list[list[str]]) -> list[dict[str, str]]:
     """Feed all cases to one batch process; '---' resets the session.
 
@@ -533,6 +686,10 @@ def main() -> int:
             failures.append(f"benign {name}: {alerts:.1%} raise an alert")
         if any_hit > args.max_low:
             failures.append(f"benign {name}: {any_hit:.1%} have a hit")
+
+    print("-" * 64)
+    failures += check_credentials(args.bin, args.cases, rng, args.min_recall, args.max_fp)
+    print("-" * 64)
 
     checks = {
         "invalid-utf8 inspected": check_invalid_utf8(args.bin, secrets[0]),
