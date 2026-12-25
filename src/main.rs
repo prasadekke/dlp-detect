@@ -12,6 +12,10 @@
 //!                         across lines (fragment reassembly); a
 //!                         line alerts only if it contains or completes a
 //!                         secret.
+//!   fragment-dlp --batch --guard
+//!                         the same, for callers that block on high and medium:
+//!                         a line that alerts is not added to the history, so
+//!                         sending it again alerts again.
 //!
 //! Full secrets are never printed. `hash` is a truncated HMAC-SHA-256 keyed by
 //! the FRAGMENT_DLP_HMAC_KEY environment variable, so a key holder can verify the
@@ -23,7 +27,7 @@ use std::io::{BufRead, Read, Write};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--batch") {
-        batch();
+        batch(args.iter().any(|a| a == "--guard"));
     } else {
         demo();
     }
@@ -49,7 +53,7 @@ fn hmac_key() -> Vec<u8> {
     key
 }
 
-fn batch() {
+fn batch(guard: bool) {
     let key = hmac_key();
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -74,7 +78,11 @@ fn batch() {
             let _ = writeln!(out, "reset");
         } else {
             let (dest, payload) = line.split_once('\t').unwrap_or(("default", line));
-            let report = session.inspect_report(dest, payload);
+            let report = if guard {
+                session.guard(dest, payload)
+            } else {
+                session.inspect_report(dest, payload)
+            };
             for hit in &report.hits {
                 let _ = writeln!(
                     out,

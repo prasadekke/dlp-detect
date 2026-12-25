@@ -15,10 +15,11 @@ fn main() {
         ("email", "first half: SYNTH-SECRET-WXYZ"),
         ("email", "ok"),
         ("email", "9876QRST5432"),
+        ("email", "9876QRST5432"), // a retry is blocked too
     ];
 
     for (destination, message) in outgoing {
-        let report = session.inspect_report(destination, message);
+        let report = session.guard(destination, message);
 
         // High and medium are alerts. Low is a guess: log it, do not block on it.
         let alert = report.hits.iter().find(|h| h.confidence >= Confidence::Medium);

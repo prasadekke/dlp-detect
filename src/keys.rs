@@ -385,7 +385,7 @@ fn bare_secrets(text: &str, from: usize, to: usize) -> Vec<(usize, &str)> {
 // ---------- pieces across messages ----------
 
 /// What reassembly needs to know about one field of a message.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Pieces {
     text: String,
     /// Where the text ends in the beginning of a credential, and whether that is

@@ -625,3 +625,38 @@ fn hostile_repetition_is_fast() {
         assert!(started.elapsed().as_secs() < 5, "{unit}");
     }
 }
+
+#[test]
+fn guard_blocks_every_retry() {
+    let token = github("ghp_");
+    for secret in [SECRET, token.as_str()] {
+        let mut s = Session::new();
+        let mut blocked = |m: &str| !alerts(&s.guard("ext", m).hits).is_empty();
+        let (first, last) = secret.split_at(20);
+        assert!(!blocked(first));
+        for _ in 0..3 {
+            assert!(blocked(last), "retry");
+        }
+        assert!(!blocked("let me try that again"));
+        assert!(blocked(last), "retry after chatter");
+        let (middle, end) = last.split_at(5);
+        assert!(!blocked(middle));
+        assert!(blocked(end), "split differently");
+        assert!(blocked(end));
+        assert!(blocked(secret), "whole");
+        assert!(blocked(secret));
+    }
+}
+
+#[test]
+fn guard_keeps_blocked_messages_out() {
+    let mut s = Session::new();
+    s.max_destinations = 1;
+    s.guard("a", &SECRET[..20]);
+    // A blocked message to a new destination does not push out the old one.
+    assert!(!s.guard("b", SECRET).hits.is_empty());
+    assert!(!alerts(&s.guard("a", &SECRET[20..]).hits).is_empty());
+    // Reporting without blocking still alerts once.
+    assert!(!alerts(&s.inspect("a", &SECRET[20..])).is_empty());
+    assert!(alerts(&s.inspect("a", &SECRET[20..])).is_empty());
+}

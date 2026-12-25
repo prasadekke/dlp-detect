@@ -1140,7 +1140,7 @@ pub fn scan(payload: &str) -> Vec<Hit> {
 // ---------- session fragment reassembly ----------
 
 /// One field of a message: a JSON string value, or a whole plain message.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Field {
     text: String,
     stream: Stream,
@@ -1214,7 +1214,7 @@ impl Field {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Message {
     fields: Vec<Field>,
 }
@@ -1245,7 +1245,7 @@ impl Message {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Destination {
     messages: VecDeque<Message>,
     last_used: u64,
@@ -1287,6 +1287,24 @@ impl Session {
     /// Like `inspect`, but reports whether the payload scan was incomplete
     /// (decode budget exhausted), so it never passes silently.
     pub fn inspect_report(&mut self, destination: &str, payload: &str) -> ScanReport {
+        self.record(destination, payload, |_| true)
+    }
+
+    /// For callers that block on an alert (high or medium). A blocked message was
+    /// not sent, so it leaves no trace in the history: sent again, it is blocked again.
+    pub fn guard(&mut self, destination: &str, payload: &str) -> ScanReport {
+        self.record(destination, payload, |r| {
+            r.hits.iter().all(|h| h.confidence == Confidence::Low)
+        })
+    }
+
+    /// Inspect a message, and keep it in the history if `sent` says so.
+    fn record(
+        &mut self,
+        destination: &str,
+        payload: &str,
+        sent: fn(&ScanReport) -> bool,
+    ) -> ScanReport {
         // Degenerate limits would silently disable reassembly; clamp them.
         self.max_buffer = self.max_buffer.max(256);
         self.max_destinations = self.max_destinations.max(1);
@@ -1306,7 +1324,8 @@ impl Session {
         }
 
         self.clock += 1;
-        let dest = self.destinations.entry(destination.to_string()).or_default();
+        // Work on a copy (history is bounded by max_buffer), stored only if sent.
+        let mut dest = self.destinations.get(destination).cloned().unwrap_or_default();
         dest.last_used = self.clock;
         let mut hits = own;
         for field in &message.fields {
@@ -1333,13 +1352,18 @@ impl Session {
             }
         }
 
+        let report = ScanReport { hits: best_hits(hits), incomplete: report.incomplete };
+        if !sent(&report) {
+            return report;
+        }
+        self.destinations.insert(destination.to_string(), dest);
         if self.destinations.len() > self.max_destinations {
             let oldest = self.destinations.iter().min_by_key(|(_, d)| d.last_used);
             if let Some(name) = oldest.map(|(name, _)| name.clone()) {
                 self.destinations.remove(&name);
             }
         }
-        ScanReport { hits: best_hits(hits), incomplete: report.incomplete }
+        report
     }
 }
 

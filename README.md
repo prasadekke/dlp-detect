@@ -61,7 +61,7 @@ in pieces. Full version: [examples/guard.rs](examples/guard.rs), run with
 use fragment_dlp::{Confidence, Session};
 
 let mut session = Session::new();
-let report = session.inspect_report("slack", "the key is SYNTH-SECRET-ABCD1234EFGH5678");
+let report = session.guard("slack", "the key is SYNTH-SECRET-ABCD1234EFGH5678");
 if report.hits.iter().any(|h| h.confidence >= Confidence::Medium) {
     // block the message
 } else if report.incomplete {
@@ -77,7 +77,13 @@ $ python3 examples/guard.py
 send    {"tool": "send_message", "body": "the report is ready"}
 send    {"tool": "send_message", "body": "SYNTH-SECRET-ABCD"}
 block   {"tool": "send_message", "body": "1234EFGH5678"}
+block   {"tool": "send_message", "body": "1234EFGH5678"}
 ```
+
+Use `guard` (or `--batch --guard`) if you block on alerts: a blocked message stays out
+of the history, so a retry is blocked too. Use `inspect_report` (or `--batch`) if you
+only report: each secret then alerts once. If `guard` mistakes a short reply for the rest
+of a secret, that reply stays blocked while the first piece is in the history.
 
 The first piece has already gone out by the time the second is blocked. To avoid
 that, hold messages until the conversation has been checked.

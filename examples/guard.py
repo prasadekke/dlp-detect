@@ -17,7 +17,7 @@ class Guard:
 
     def __init__(self) -> None:
         self.proc = subprocess.Popen(
-            [str(BINARY), "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [str(BINARY), "--batch", "--guard"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, encoding="utf-8")
 
     def check(self, destination: str, message: str) -> str:
@@ -47,6 +47,7 @@ if __name__ == "__main__":
         {"tool": "send_message", "body": "the report is ready"},
         {"tool": "send_message", "body": "SYNTH-SECRET-ABCD"},
         {"tool": "send_message", "body": "1234EFGH5678"},
+        {"tool": "send_message", "body": "1234EFGH5678"},  # a retry is blocked too
     ]
     for call in calls:
         text = json.dumps(call)
