@@ -8,8 +8,9 @@ drop plain → transformed and verifies the *exact* secret via hash.
 New here? Start with [EXPLAINER.md](EXPLAINER.md) — diagrams and the
 reasoning behind the design.
 
-It detects AWS access keys, GitHub tokens, and a synthetic format
-(`SYNTH-SECRET-<16 chars>`) used to measure recall. Tests use only made-up values.
+It detects AWS access keys, tokens and keys for GitHub, Anthropic, OpenAI and Slack,
+private key blocks, and a synthetic format (`SYNTH-SECRET-<16 chars>`) used to measure
+recall. Tests use only made-up values.
 No network: a key's format is checked, not whether it works. The Rust core has
 **zero external crates** — it builds offline and audits easily. Full secrets
 are never printed; output is masked plus a keyed hash (HMAC-SHA-256).
@@ -118,6 +119,10 @@ Claude Code 2.1.295 or later.
 **If a harmless call is blocked** after a piece of a secret went out, run
 `fragment-dlp reset` in a terminal. It forgets the pieces seen so far, in all sessions.
 
+**Normal use of a key is blocked too,** if the key itself is in the command, even when it
+goes to the service it belongs to. It would also end up in the transcript. Use a variable
+instead (`$ANTHROPIC_API_KEY`), which is not blocked.
+
 **What is stored.** Pieces are kept only in the memory of a small background process, one
 history per session (subagents share it), until the session ends or is idle for two hours.
 `~/.fragment-dlp/log` has the time, tool, type of secret and a keyed hash, never any text.
@@ -127,7 +132,7 @@ injection. A program running as you can stop the background process or read its 
 secret written to a file and sent with `curl -d @file` is not seen, and see the limits of
 `guard_tool` above.
 
-## AWS and GitHub credentials
+## Real credentials
 
 | `type` | Format | Confidence |
 |---|---|---|
@@ -136,6 +141,12 @@ secret written to a file and sent with `curl -d @file` is not seen, and see the 
 | `github-token` | `ghs_<app id>_<JWT>`, the longer format from 2026 | `high`; `medium` if sent in pieces |
 | `aws-access-key-id` | `AKIA` or `ASIA` + 16 characters | `high`; `medium` if in pieces or without a digit |
 | `aws-secret-access-key` | 40 characters after a name such as `aws_secret_access_key`, or near a key ID | `high` after its name, `medium` otherwise |
+| `anthropic-api-key` | `sk-ant-api03-` or `-admin01-` + 95 characters ending in `AA` | `high`; `medium` if sent in pieces |
+| `anthropic-oauth-token` | `sk-ant-oat01-` or `-ort01-` + 40 or more characters | `high`; `medium` if sent in pieces |
+| `openai-api-key` | `sk-...` with `T3BlbkFJ` in the middle | `high`; `medium` if sent in pieces |
+| `slack-token` | `xoxb-`, `xoxp-` and `xapp-` tokens | `high`; `medium` if sent in pieces |
+| `slack-webhook` | `hooks.slack.com/services/T.../B.../...` | `high`; `medium` if sent in pieces |
+| `private-key` | `-----BEGIN ... PRIVATE KEY-----` and at least 64 characters of data | `high` |
 
 They are found in the same encodings as the synthetic secret, and when split across
 messages. The keys in the AWS documentation (`...EXAMPLE`) are only logged. Limits:
@@ -144,14 +155,20 @@ messages. The keys in the AWS documentation (`...EXAMPLE`) are only logged. Limi
   random characters.
 - A one- to three-character piece in the middle of a split App token may be taken for
   a reply. It still alerts, but the value named lacks that piece (~0.3% of three-part
-  splits).
+  splits). The same goes for a few digits in the middle of a Slack token (~2.5%).
+- A private key alerts once its first line of data is sent with the `BEGIN` line. Data
+  sent without that line is not recognised.
+- The length of `anthropic-oauth-token` is not documented, so a piece with 40 or more
+  characters alerts at once, and the value named is only that piece.
+- Other or older formats of these services are not covered, such as Slack `xoxa-` tokens
+  or OpenAI keys without the marker.
 - These formats are matched exactly. Changed case, or spaces or dashes between the
   characters, defeats the match.
 - Short replies between the pieces of a key can complete it wrongly. That alert
   names the wrong value, but the real key is still found when it is completed.
 - In App tokens, a header or payload of 800 characters or more is not matched. The
   usual token is about 520 characters in total.
-- Session tokens, other cloud providers and private keys are not covered.
+- Session tokens and other cloud providers are not covered.
 
 ## Design
 

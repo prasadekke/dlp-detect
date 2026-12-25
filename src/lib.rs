@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 mod args;
+mod formats;
 mod hmac;
 mod keys;
 pub use hmac::hmac_sha256;

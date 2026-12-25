@@ -393,7 +393,36 @@ def aws_secret(rng: random.Random) -> str:
     return chars(rng, ALNUM + "/+", 40)
 
 
+def numbers(rng: random.Random, n: int) -> str:
+    return "-".join(str(rng.randint(10**10, 10**13 - 1)) for _ in range(n))
+
+
+def openai(rng: random.Random) -> str:
+    n, mark = rng.choice([20, 58, 74]), "T3Blbk" + "FJ"
+    prefix = "sk-" if n == 20 else rng.choice(["sk-proj-", "sk-svcacct-", "sk-admin-"])
+    alphabet = ALNUM if n == 20 else ALNUM + "-_"
+    return prefix + chars(rng, alphabet, n) + mark + chars(rng, alphabet, n)
+
+
+def slack(rng: random.Random) -> str:
+    hexed = string.digits + "abcdef"
+    return rng.choice([
+        lambda: f"xoxb-{numbers(rng, 2)}-{chars(rng, ALNUM, 24)}",
+        lambda: f"xoxp-{numbers(rng, 3)}-{chars(rng, hexed, 32)}",
+        lambda: f"xapp-1-A{chars(rng, string.ascii_uppercase + string.digits, 10)}-{numbers(rng, 1)}-{chars(rng, hexed, 64)}",
+    ])()
+
+
+def slack_webhook(rng: random.Random) -> str:
+    code = lambda: chars(rng, string.ascii_uppercase + string.digits, 10)
+    return f"hooks.slack.com/services/T{code()}/B{code()}/{chars(rng, ALNUM, 24)}"
+
+
 CREDENTIALS = {
+    "anthropic": lambda rng: f"sk-ant-{rng.choice(['api03', 'admin01'])}-{chars(rng, ALNUM + '-_', 93)}AA",
+    "openai": openai,
+    "slack token": slack,
+    "slack webhook": slack_webhook,
     "github classic": github_classic,
     "github fine-grained": lambda rng: f"github_pat_{chars(rng, ALNUM, 22)}_{chars(rng, ALNUM, 59)}",
     "github app": github_app,
@@ -425,6 +454,12 @@ CREDENTIAL_TRANSFORMS = {
 }
 
 
+def pem(name: str, rng: random.Random, sep: str = "\n") -> str:
+    data = chars(rng, ALNUM + "+/", rng.choice([160, 1600]))
+    lines = [data[i:i + 64] for i in range(0, len(data), 64)]
+    return sep.join([f"-----BEGIN {name}-----", *lines, f"-----END {name}-----"])
+
+
 def lookalikes(rng: random.Random) -> list[str]:
     """Twenty messages of values that resemble credentials but are not."""
     hexed = string.digits + "abcdef"
@@ -442,6 +477,12 @@ def lookalikes(rng: random.Random) -> list[str]:
             "tokens start with ghp_ or github_pat_", "set GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx",
             "keys start with AKIA", "rotate the aws_secret_access_key", "aws_secret_access_key=",
             "example: AKIAIOSFODNN7EXAMPLE and " + "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",
+            "sk-ant-api03-" + "x" * 95, "export OPENAI_API_KEY=sk-proj-...", "xoxb-your-bot-token",
+            f"pip install sk-learn-{chars(rng, ALNUM, 40)}", f"task-sk-{chars(rng, ALNUM, 48)}",
+            f"class sk-{'-'.join(word(rng) for _ in range(12))}",
+            "https://hooks.slack.com/services/T00000000/B00000000/" + "X" * 24,
+            pem("PUBLIC KEY", rng), pem("CERTIFICATE", rng),
+            "-----BEGIN PRIVATE KEY----- MIIEvQIBADANBgkq... -----END PRIVATE KEY-----",
             "ASIA PACIFIC", benign_text(rng), benign_text(rng), *menu_picks(2, rng),
         ])
     return [one() for _ in range(20)]
@@ -465,11 +506,14 @@ def check_credentials(binary: Path, cases: int, rng: random.Random, min_recall: 
         # Capital replies and pieces of a key ID can fit together in two ways, which
         # is then only logged.
         ambiguous = kind == "aws key id" and "replies" in name
-        if right < (min(min_recall, 0.95) if ambiguous else min_recall):
+        # The numbers in a Slack token vary in length, so it also fits without a short
+        # middle piece. That still alerts, with the wrong value.
+        flexible = kind.startswith("slack") and name == "split 3"
+        if right < (min(min_recall, 0.95 if ambiguous else 0.92) if ambiguous or flexible else min_recall):
             failures.append(f"{kind}, {name}: {right:.1%} alert")
         # Replies can complete half a key by chance. That names the wrong value, but
         # half a real key was sent, so the alert itself is right.
-        if wrong > 0.01 and "replies" not in name and "picks" not in name:
+        if wrong > (0.08 if flexible else 0.01) and "replies" not in name and "picks" not in name:
             failures.append(f"{kind}, {name}: {wrong:.1%} wrong")
 
     for kind, make in CREDENTIALS.items():
@@ -500,6 +544,31 @@ def check_credentials(binary: Path, cases: int, rng: random.Random, min_recall: 
         print(f"{'aws secret key':<20} {name:<22} {right:>8.1%} alert")
         if right < min_recall:
             failures.append(f"aws secret key, {name}: {right:.1%} alert")
+    # These have no fixed length: a long first piece alerts on its own.
+    for name, fn in CREDENTIAL_TRANSFORMS.items():
+        keys = [f"sk-ant-{rng.choice(['oat01', 'ort01'])}-{chars(rng, ALNUM + '-_', rng.randint(60, 160))}"
+                for _ in range(max(1, cases // 10) if "file" in name else cases)]
+        got = run_cases(binary, [fn(k, rng) for k in keys])
+        split = "split" in name
+        right = sum(any(c != "low" and (split or h == fingerprint(k)) for h, c in g.items())
+                    for k, g in zip(keys, got)) / len(keys)
+        print(f"{'anthropic oauth':<20} {name:<22} {right:>8.1%} alert")
+        if right < min_recall:
+            failures.append(f"anthropic oauth, {name}: {right:.1%} alert")
+    # A key block alerts as soon as one line of its data is sent.
+    names = ["PRIVATE KEY", "RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY"]
+    for name, fn in {
+        "plain": lambda p: [f"here: {p} done"],
+        "json": lambda p: [json.dumps({"file": p})],
+        "json in json": lambda p: [json.dumps({"arguments": json.dumps({"file": p})})],
+        "base64": lambda p: [b64(p)],
+        "first 120 characters": lambda p: [p[:120]],
+    }.items():
+        got = run_cases(binary, [fn(pem(rng.choice(names), rng)) for _ in range(cases)])
+        right = sum(any(c != "low" for c in g.values()) for g in got) / cases
+        print(f"{'private key':<20} {name:<22} {right:>8.1%} alert")
+        if right < min_recall:
+            failures.append(f"private key, {name}: {right:.1%} alert")
     sessions = [lookalikes(rng) for _ in range(max(200, cases))]
     got = run_cases(binary, sessions)
     alerts = sum(any(c != "low" for c in g.values()) for g in got) / len(got)

@@ -8,8 +8,9 @@ cannot evade a known-pattern detector by **encoding** the secret or
 chat and JSON traffic.
 
 The main keyword is synthetic (`SYNTH-SECRET-<16 characters>`) so recall can be
-measured exactly. It also detects real AWS access keys and GitHub tokens, using
-their fixed prefixes, lengths and, for most GitHub tokens, a built-in checksum.
+measured exactly. It also detects real AWS, GitHub, Anthropic, OpenAI and
+Slack credentials and private key blocks, using their fixed prefixes, lengths and, for
+most GitHub tokens, a built-in checksum.
 
 ## Why this problem exists
 
@@ -218,7 +219,7 @@ message on ordinary traffic and 1.1 ms on fuzz input.
 - **Nested encoding wrapped over several lines inside a large decoded file** —
   unbroken tokens are decoded again, wrapped ones are not. The budget reports
   genuinely huge payloads as `incomplete` rather than skipping silently.
-- **Secret formats other than AWS and GitHub** — more formats, or exact-data
+- **Secret formats other than the ones in the README** — more formats, or exact-data
   fingerprint matching is the next layer, and it plugs into the same
   canonicalisation and reassembly machinery.
 

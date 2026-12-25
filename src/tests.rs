@@ -698,3 +698,65 @@ fn pieces_in_tool_calls() {
         assert_eq!(blocked(&mut s, "Bash", curl(last)), secret != SECRET);
     }
 }
+
+/// Characters that look random, always the same.
+fn filler(n: usize) -> String {
+    let set = b"q7RkZ2mXv9LpT4cWn8JdY3hSb6FgKe5";
+    (0..n).map(|i| set[(i * 7 + i / 31) % set.len()] as char).collect()
+}
+
+#[test]
+fn fixed_formats() {
+    let digits = "123456789012";
+    let hex: String = filler(64).bytes().map(|b| format!("{:x}", b % 16)).collect();
+    let mark = format!("{}{}", "T3Blbk", "FJ");
+    let cases = [
+        ("anthropic-api-key", format!("sk-ant-api03-{}AA", filler(93))),
+        ("openai-api-key", format!("sk-{}{mark}{}", filler(20), filler(20))),
+        ("openai-api-key", format!("sk-proj-{}{mark}{}", filler(74), filler(74))),
+        ("slack-token", format!("xoxb-{digits}-{digits}-{}", filler(24))),
+        ("slack-token", format!("xoxp-{digits}-{digits}-{digits}-{}", &hex[..32])),
+        ("slack-token", format!("xapp-1-A0123456789-{digits}-{hex}")),
+        ("slack-webhook", format!("hooks.slack.com/services/T01234567/B01234567/{}", filler(24))),
+    ];
+    for (kind, key) in &cases {
+        let expected = vec![(*kind, key.as_str())];
+        for text in [format!("key: {key}, ok"), format!("https://{key}?a=b"), format!("K={key}")] {
+            assert_eq!(alerts(&scan(&text)), expected, "{kind}");
+        }
+        // Part of a longer word, one character short, or one too many.
+        for text in [format!("a{key}"), key[..key.len() - 1].to_string(), format!("{key}x")] {
+            assert!(scan(&text).is_empty(), "{kind}");
+        }
+        for at in [3, 20, key.len() - 9] {
+            let hits = session(&[&key[..at], "thanks", &key[at..]]);
+            assert!(hits[0].is_empty() && alerts(&hits[2]) == expected, "{kind} at {at}");
+        }
+    }
+    assert!(scan(&format!("sk-ant-api03-{}AA", "x".repeat(93))).is_empty());
+    for (prefix, len) in [("sk-ant-oat01-", 95), ("sk-ant-ort01-", 40), ("sk-ant-ort01-", 160)] {
+        let token = format!("{prefix}{}", filler(len));
+        assert_eq!(alerts(&scan(&format!("t={token} ok"))), [("anthropic-oauth-token", token.as_str())]);
+        assert!(scan(&token[..prefix.len() + 39]).is_empty());
+        let hits = session(&[&token[..30], "thanks", &token[30..]]);
+        assert_eq!(alerts(&hits[2]), [("anthropic-oauth-token", token.as_str())]);
+    }
+}
+
+#[test]
+fn private_key_blocks() {
+    let data = filler(200);
+    let block = |name: &str, sep: &str| {
+        format!("-----BEGIN {name}-----{sep}{}{sep}{}{sep}-----END {name}-----", &data[..64], &data[64..])
+    };
+    let expected = vec![("private-key", data.as_str())];
+    for name in ["PRIVATE KEY", "RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
+        for sep in ["\n", "\r\n", "\\n", "\\\\n", " "] {
+            assert_eq!(alerts(&scan(&block(name, sep))), expected, "{name} {sep:?}");
+        }
+    }
+    assert!(scan(&block("PUBLIC KEY", "\n")).is_empty());
+    assert!(scan("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq...\n-----END PRIVATE KEY-----").is_empty());
+    // The first lines are enough.
+    assert_eq!(alerts(&scan(&block("PRIVATE KEY", "\n")[..120])).len(), 1);
+}

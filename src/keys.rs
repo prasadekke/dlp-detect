@@ -1,4 +1,4 @@
-//! AWS and GitHub credentials.
+//! AWS and GitHub credentials, and joining pieces of all credentials.
 //!
 //! | Kind | Format | Evidence |
 //! |---|---|---|
@@ -11,7 +11,7 @@
 //! Unlike the synthetic secret, these are case-sensitive and never spaced out, so
 //! they are matched on the text itself and not on the token stream.
 
-use crate::{Confidence, Hit};
+use crate::{formats, Confidence, Hit};
 
 /// Unrelated messages allowed between two pieces, as for the synthetic secret.
 const MAX_CHATTER: usize = crate::MAX_CHATTER;
@@ -38,7 +38,7 @@ const GITHUB: &str = "github-token";
 
 /// How a string compares with the formats above.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Status {
+pub(crate) enum Status {
     No,
     /// The beginning of a credential.
     Partial,
@@ -54,7 +54,7 @@ fn is_key_char(b: u8) -> bool {
     is_secret_char(b) || matches!(b, b'_' | b'-' | b'.')
 }
 
-fn distinct(s: &str) -> usize {
+pub(crate) fn distinct(s: &str) -> usize {
     let mut seen = [false; 256];
     s.bytes().for_each(|b| seen[b as usize] = true);
     seen.iter().filter(|s| **s).count()
@@ -111,6 +111,9 @@ fn check(s: &str, named: bool) -> Status {
             _ if random_secret(s) => Full(AWS_SECRET, unless_example(s, Confidence::High)),
             _ => No,
         };
+    }
+    if s.bytes().next().is_some_and(|b| formats::may_start(b, s.as_bytes().get(1).copied())) {
+        return formats::check(s);
     }
     let Some(prefix) = PREFIXES.iter().find(|p| s.starts_with(**p)) else {
         return if PREFIXES.iter().any(|p| p.starts_with(s)) { Partial } else { No };
@@ -276,6 +279,13 @@ pub(crate) fn scan(text: &str, via: &str) -> Vec<Hit> {
     while i + AWS_ID_LEN <= b.len() {
         let aws = b[i] == b'A' && matches!(b.get(i..i + 4), Some(b"AKIA" | b"ASIA"));
         let github = b[i] == b'g' && matches!(b.get(i + 1), Some(b'h' | b'i'));
+        if formats::may_start(b[i], b.get(i + 1).copied()) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            if let Some((len, kind)) = formats::at(&text[i..]) {
+                hits.push(hit(&text[i..i + len], kind, via, Confidence::High));
+                i += len;
+                continue;
+            }
+        }
         if !aws && !github {
             i += 1;
             continue;
@@ -293,6 +303,9 @@ pub(crate) fn scan(text: &str, via: &str) -> Vec<Hit> {
             continue;
         }
         i += 1;
+    }
+    for data in formats::private_keys(text) {
+        hits.push(hit(&data, formats::PRIVATE_KEY, via, Confidence::High));
     }
     for start in after_names(text).into_iter().map(|end| value_start(text, end)) {
         let end = run_end(text, start, AWS_SECRET_LEN + 1, is_secret_char);
@@ -409,7 +422,7 @@ impl Pieces {
         let tail = b.iter().rposition(|b| !is_key_char(*b)).map_or(0, |p| p + 1);
         for i in tail.max(text.len().saturating_sub(MAX_LEN))..text.len() {
             let begins = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-            if begins && matches!(b[i], b'A' | b'g') && check(&text[i..], false) == Status::Partial {
+            if begins && matches!(b[i], b'A' | b'g' | b's' | b'x' | b'h') && check(&text[i..], false) == Status::Partial {
                 starts.push((i, false));
             }
         }
