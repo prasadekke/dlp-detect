@@ -1,0 +1,12 @@
+[package]
+name = "dlp-detect"
+version = "0.1.0"
+edition = "2021"
+description = "DLP detection core prototype: canonicalisation + cross-message fragment reassembly (synthetic data only)"
+license = "MIT"
+
+# Deliberately no external crates: the core builds offline and audits easily.
+# Real detectors would add aho-corasick / regex / unicode-normalization here.
+
+[profile.release]
+opt-level = 3
